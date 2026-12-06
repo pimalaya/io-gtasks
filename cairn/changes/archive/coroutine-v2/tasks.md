@@ -39,10 +39,10 @@ change: coroutine-v2
 
 ## Left for the controller and the owner
 
-- [ ] Fresh review of the port
+- [x] Fresh review of the port (the controller's, before landing; its findings are not itemised here)
 - [ ] The naming of the task list target (`tasklist`, one word, in `gtasks_tasklist_*`, `GtasksTasklistListParams` and the trait methods) beside the resource types kept as the reference names them (`GtasksTaskList`); and `gtasks_task_clear` for `tasks.clear`, a collection-level method under the singular target
 - [x] `GtasksClientStd::run` against a loopback server: `raw` takes any URL, so `std_client_runs_raw_over_loopback` and `std_client_connect_failure_is_a_send_error` (tests/client.rs) reach a plain `http` server on 127.0.0.1 with no base URL option; the fixed `GTASKS_API_BASE` binds the methods only
 - [ ] The no_std check of `--no-default-features --features client` built for the host target only; no bare-metal target was built
 - [ ] Master's `//` comments left in files the port did not rewrite: src/v1/field.rs (one), src/v1/rest/tasks/ical.rs (four), tests/query.rs (three)
 - [ ] The Android app, the crate's only consumer, moves in wave 4 (see the report of this change)
-- [ ] Fold the delta into the spec, log, archive
+- [x] Fold the delta into the spec, log, archive
