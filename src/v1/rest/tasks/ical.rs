@@ -25,6 +25,8 @@
 //! `RRULE`, alarms, `X-` properties) has no field to land in and is
 //! dropped on the way back: a task has nowhere to keep it.
 
+use core::fmt;
+
 use alloc::{
     string::{String, ToString},
     vec,
@@ -44,7 +46,6 @@ use ical::{
     value::{IcalValue, datetime::IcalDateTime, text::IcalText},
 };
 use jiff::Timestamp;
-use thiserror::Error;
 
 use crate::v1::{
     field::GtasksField,
@@ -227,17 +228,33 @@ impl GtasksTask {
 }
 
 /// An iCalendar document that cannot become a task.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum GtasksTaskIcalError {
     /// The document does not parse.
-    #[error("Parse iCalendar: {0}")]
-    Parse(#[source] IcalParseError),
+    Parse(IcalParseError),
     /// The document holds a component a task list does not model.
-    #[error("A task list holds tasks only, not {0}")]
     NotATodo(String),
     /// The document holds no component at all.
-    #[error("The iCalendar contents carry no VTODO")]
     NoTodo,
+}
+
+impl fmt::Display for GtasksTaskIcalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parse(_) => write!(f, "Parse iCalendar"),
+            Self::NotATodo(name) => write!(f, "A task list holds tasks only, not {name}"),
+            Self::NoTodo => write!(f, "The iCalendar contents carry no VTODO"),
+        }
+    }
+}
+
+impl core::error::Error for GtasksTaskIcalError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Parse(err) => Some(err),
+            Self::NotATodo(_) | Self::NoTodo => None,
+        }
+    }
 }
 
 /// The VTODO of a parsed document: the document itself, or its first

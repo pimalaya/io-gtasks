@@ -17,22 +17,18 @@ This repository follows [Cairn](https://github.com/pimalaya/cairn): a living spe
 
 ## Feature matrix
 
-io-gtasks follows the standard layered split (no_std resource types, the I/O-free coroutines behind the `client` feature, then the std client behind the `std` feature, implying `client`), plus the iCalendar projection and a vendored switch compiling the TLS dependencies from source:
+io-gtasks follows the standard layered split: no_std resource types, the I/O-free coroutines and the client trait pair behind the `client` feature, then the std client behind the `std` feature, implying `client`, plus `ical` for the VTODO projection. The crate picks no TLS provider: an application enables one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 ```sh
-cargo build --no-default-features                        # resource types only, no std leak
-cargo build --no-default-features --features client      # coroutines, still no_std
-cargo build --no-default-features --features ical        # resource types and the VTODO projection
-cargo build --no-default-features --features std         # light client, no TLS deps
-cargo build                                              # full client (rustls-ring by default)
-cargo build --no-default-features --features rustls-aws  # full client, aws-lc-rs crypto
-cargo build --no-default-features --features native-tls  # full client, platform TLS
-cargo build --features vendored                          # vendored TLS dependencies
+cargo build --no-default-features                    # resource types only, no std leak
+cargo build --no-default-features --features client  # coroutines and client traits, still no_std
+cargo build --no-default-features --features ical    # resource types and the VTODO projection
+cargo build                                          # std client (client + std)
 ```
 
 ## Tests
 
-The default suite is fully offline: every coroutine is driven against an in-memory stream replaying a canned HTTP response, so no network access nor OAuth token is required.
+The default suite is fully offline: every coroutine runs against a scripted host or inside io-http's real layer over a canned HTTP response, so no network access nor OAuth token is required.
 
 ```sh
 cargo test --all-features
@@ -43,18 +39,18 @@ The suites under tests/ mirror the source tree, one file per resource plus the c
 | Suite                   | What it covers                                                                                      |
 |-------------------------|------------------------------------------------------------------------------------------------------|
 | tests/common/mod.rs     | The scripted-coroutine harness: canned responses in, request bytes and terminal value out             |
-| tests/send.rs           | The transport: the authorized request, the path encoding, the etag guard, the error envelope, the redirect refusal, the keep-alive flag |
+| tests/send.rs           | The exchange: the authorized request, the path encoding, the etag guard, the error envelope, the redirect refusal, what is worth sending again |
 | tests/query.rs          | The query serializer: what reaches the URL and what deliberately does not                             |
 | tests/tasklists.rs      | Every task list method's request line, query, body and parsed response                                |
 | tests/tasks.rs          | Every task method's request line, query, body and parsed response, and the wire spelling of the enums |
-| tests/client.rs         | The std client over a scripted stream, including its error paths                                      |
+| tests/client.rs         | The client trait pair over a scripted implementor, its error paths and the std client's `Debug`      |
 | tests/google.rs         | The live tests, ignored by default                                                                    |
 
 The VTODO projection is covered by the unit tests at the bottom of src/v1/rest/tasks/ical.rs.
 
 A test asserts on the request as written on the wire, since the query keys are camelCase and a silent rename is exactly the kind of regression the offline suite exists to catch.
 
-tests/google.rs holds ignored end-to-end tests against the live Tasks API, needing a TLS feature and either a `GTASKS_ACCESS_TOKEN` or a service account key. `account` only reads; `tasks` walks the whole surface on two throwaway task lists, and `ical` writes a task from a VTODO and patches it from an edited one; both delete their lists however the run ends. Each runs once as the service account and once as the Workspace user it acts for through domain-wide delegation:
+tests/google.rs holds ignored end-to-end tests against the live Tasks API, needing either a `GTASKS_ACCESS_TOKEN` or a service account key. `account` only reads; `tasks` walks the whole surface on two throwaway task lists, and `ical` writes a task from a VTODO and patches it from an edited one; both delete their lists however the run ends. Each runs once as the service account and once as the Workspace user it acts for through domain-wide delegation:
 
 ```sh
 GTASKS_ACCESS_TOKEN=<token> cargo test --features ical --test google -- --ignored --test-threads 1
@@ -84,7 +80,7 @@ cargo-tarpaulin ships in the devshell, so the number CI reports can be reproduce
 cargo tarpaulin --engine llvm --all-features --out Stdout
 ```
 
-The offline suites cover about 96% of the lines. What is left out is `GtasksClientStd::connect`, which opens a real TCP and TLS connection and therefore cannot run offline, a few conveniences of `GtasksField`, plus a handful of lines inside generic functions that the llvm instrumentation attributes to no test even though the suites demonstrably execute them. Do not reshape the code to chase those.
+The offline suites cover about 96% of the lines. What is left out is the std client's own network path, `GtasksClientStd` answering over a real TCP and TLS connection, which cannot run offline, a few conveniences of `GtasksField`, plus a handful of lines inside generic functions that the llvm instrumentation attributes to no test even though the suites demonstrably execute them. Do not reshape the code to chase those.
 
 ## CI
 

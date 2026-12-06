@@ -177,15 +177,52 @@ fn reports_an_unparsable_success_body() {
 
 #[test]
 fn flags_the_transient_statuses_as_retryable() {
+    let error = |status, body: &[u8]| {
+        let mut err = GtasksApiError::parse(status, body);
+        err.method = String::from("GET");
+        GtasksSendError::Api(Box::new(err))
+    };
+
     for status in [429, 500, 502, 503, 504] {
-        let err = GtasksSendError::Api(GtasksApiError::parse(status, b"busy"));
+        let err = error(status, b"busy");
         assert!(err.is_retryable(), "{status} should be retryable");
     }
 
     for status in [400, 401, 403, 404, 409, 412] {
-        let err = GtasksSendError::Api(GtasksApiError::parse(status, b"nope"));
+        let err = error(status, b"nope");
         assert!(!err.is_retryable(), "{status} should not be retryable");
     }
+}
+
+/// A 5xx may follow a write that landed: only a safe method is worth
+/// sending again on it, while a rate limit is worth it for any method.
+#[test]
+fn a_5xx_is_worth_sending_again_only_to_a_safe_method() {
+    let unavailable = r#"{"error":{"code":503,"message":"backend error"}}"#;
+    let unavailable = http_response("503 Service Unavailable", &[], unavailable);
+    let auth = auth();
+
+    let get = gtasks_task_get(IO, &auth, "@default", "t1");
+    let (_, ret) = exchange(get, &unavailable);
+    let err = ret.unwrap_err();
+    assert_eq!(err.api().unwrap().method, "GET");
+    assert!(err.is_retryable());
+
+    let delete = gtasks_task_delete(IO, &auth, "@default", "t1", None);
+    let (_, ret) = exchange(delete, &unavailable);
+    let err = ret.unwrap_err();
+    assert_eq!(err.api().unwrap().method, "DELETE");
+    assert!(!err.is_retryable());
+
+    let throttled = r#"{"error":{"code":429,"message":"slow down","status":"RESOURCE_EXHAUSTED"}}"#;
+    let throttled = http_response("429 Too Many Requests", &[], throttled);
+    let delete = gtasks_task_delete(IO, &auth, "@default", "t1", None);
+    let (_, ret) = exchange(delete, &throttled);
+    assert!(ret.unwrap_err().is_retryable());
+
+    let parsed = GtasksApiError::parse(503, b"");
+    assert!(parsed.method.is_empty());
+    assert!(!parsed.is_retryable());
 }
 
 /// An envelope without a code keeps the HTTP status, and a blank message
