@@ -4,8 +4,14 @@
 
 //! # io-gtasks
 //!
-//! I/O-free coroutines for the [Google Tasks REST API], built on
-//! [io-http] (HTTP/1.1) and pumped by any stream the caller owns.
+//! I/O-free coroutines for the [Google Tasks REST API] on
+//! [io-free](io_free): every method is a plain `async fn` asking
+//! [io-http]'s `HttpSend` of its host instead of performing I/O itself
+//! (the request and the network profile it connects with go up, an owned
+//! response comes back). Who answers it is the application's choice:
+//! io-http's layer over io-free's network requests, one connection per
+//! origin, or an HTTP stack of its own. The `std` feature ships a
+//! ready-made blocking client for callers who just want a working one.
 //!
 //! [Google Tasks REST API]: https://developers.google.com/workspace/tasks/reference/rest
 //! [io-http]: https://docs.rs/io-http
@@ -21,17 +27,18 @@
 //!
 //! ## Layers and features
 //!
-//! The crate has two of the three standard Pimalaya layers; there is no
-//! CLI:
-//!
-//! 1. **I/O-free coroutines** (`client` feature, on by default, `no_std`):
-//!    the whole Tasks REST logic. Without it the crate keeps the
-//!    `no_std` resource types and the `ical` projection.
-//! 2. **Std client** ([`v1::client::GtasksClientStd`], `std` feature,
-//!    implying `client`): a blocking pump over any stream, with
-//!    `connect` opening the TCP/TLS connection itself behind a TLS
-//!    feature (`rustls-ring` by default, `rustls-aws`, `native-tls`),
-//!    each implying `std`.
+//! 1. **I/O-free coroutines** (`client` feature, on by default,
+//!    `no_std`): the whole Tasks REST logic, bound by `Yields<HttpSend>`
+//!    only. Without it the crate keeps the `no_std` resource types and
+//!    the `ical` projection.
+//! 2. **Client surfaces** ([`v1::client`], `client` feature): the
+//!    [`GtasksClient`](v1::client::GtasksClient) and
+//!    [`GtasksClientAsync`](v1::client::GtasksClientAsync) trait pair,
+//!    every method a default over `run`, with no std; and, under the
+//!    `std` feature (implying `client`),
+//!    [`GtasksClientStd`](v1::client::GtasksClientStd), io-http's
+//!    blocking client over pimalaya-stream's `NetHost`. The crate picks
+//!    no TLS provider: the application enables one on pimalaya-stream.
 //!
 //! The `ical` feature adds the iCalendar projection of a task onto a
 //! VTODO and back, in [`v1::rest::tasks::ical`].
@@ -39,45 +46,43 @@
 //! ## Everything lives under v1
 //!
 //! The Tasks REST API is versioned (`/tasks/v1/`), so the crate is
-//! too: the version-agnostic [`coroutine`] contract stays at the crate
-//! root, everything else lives under [`v1`].
+//! too: everything lives under [`v1`].
 //!
-//! ## The coroutine contract
-//!
-//! Every exchange implements [`coroutine::GtasksCoroutine`]: `resume`
-//! takes the bytes read since the last yield and either requests I/O
-//! ([`coroutine::GtasksYield`] `WantsRead` / `WantsWrite`) or
-//! completes. The [`gtasks_try!`] macro is the coroutine equivalent of
-//! `?`.
+//! ## The exchange
 //!
 //! A Tasks call is a single HTTP request/response, so every REST
-//! coroutine is a thin wrapper around one shared primitive,
-//! [`v1::send::GtasksSend`]: it builds the authorized request (bearer
-//! token, JSON in and out) and parses either the 2xx body or the Tasks
-//! error envelope into [`v1::send::GtasksSendError`], whose
-//! [`v1::send::GtasksApiError`] keeps the reasons and the delay the
-//! server asked for, since the core cannot wait by itself. Redirects are
-//! never followed. The terminal [`v1::send::GtasksSendOutput`] carries
-//! the parsed response plus a keep-alive flag so pumps can reuse the
-//! connection across the many small requests a sync makes. Empty 2xx
-//! bodies (delete, clear) deserialize into the
-//! [`v1::send::GtasksNoResponse`] unit marker.
+//! coroutine is a thin wrapper around one shared exchange,
+//! [`v1::send::gtasks_send`]: it sends the authorized request built by
+//! [`v1::send::gtasks_request`], [`v1::send::gtasks_request_json`] or
+//! [`v1::send::gtasks_request_with`] (the `Authorization` header value,
+//! JSON in and out, an optional entity tag guard) and parses either the
+//! 2xx body or the Tasks error envelope into
+//! [`v1::send::GtasksSendError`], whose [`v1::send::GtasksApiError`]
+//! keeps the reasons and the delay the server asked for, since the core
+//! cannot wait by itself. Redirects are never followed: a 3xx fails with
+//! [`v1::send::GtasksSendError::UnexpectedRedirect`]. Connections are the
+//! host's: no output carries a keep-alive flag. Empty 2xx bodies (delete,
+//! clear) deserialize into the [`v1::send::GtasksNoResponse`] unit
+//! marker.
+//!
+//! Every request carries the default `NetProfile` and body bound: a host
+//! serving several backends sets the profile of the backend whose
+//! coroutine it runs.
 //!
 //! ## Naming
 //!
 //! Public items follow `<Domain><Target><Verb><Ext>`: the domain is
 //! `Gtasks`, the target-verb pair mirrors the REST method
-//! ([`v1::rest::tasks::get::GtasksTaskGet`] for `tasks.get`) and the
-//! extension distinguishes companions (`Params`, `Error`).
-//!
-//! A plural target marks a collection-level method and a singular one
-//! an item-level method, which is what tells
-//! [`v1::rest::tasks::list::GtasksTasksList`] (the tasks of a list)
-//! from [`v1::rest::tasks::get::GtasksTaskGet`] (one of them). Pure data
+//! (`gtasks_task_get` for `tasks.get`, `gtasks_tasklist_list` for
+//! `tasklists.list`) and the extension distinguishes companions
+//! (`Params`, `Error`). The target is singular, a collection-level method
+//! included (`gtasks_task_list` lists the tasks of a list,
+//! `gtasks_task_clear` clears its completed ones), and a task list is the
+//! one-word target `tasklist`, as the REST resource names it. Pure data
 //! resources omit the verb and keep the name the reference gives them:
-//! [`v1::rest::tasks::GtasksTask`] and [`v1::rest::tasks::GtasksTasks`].
-//! The stutter of `tasklists.list` is inherited rather than invented:
-//! [`v1::rest::tasklists::list::GtasksTaskListsList`].
+//! [`v1::rest::tasks::GtasksTask`], [`v1::rest::tasks::GtasksTasks`],
+//! [`v1::rest::tasklists::GtasksTaskList`] and
+//! [`v1::rest::tasklists::GtasksTaskLists`].
 //!
 //! ## Module layout
 //!
@@ -108,77 +113,89 @@
 //! ## Authentication
 //!
 //! io-gtasks does no OAuth itself: the API only accepts OAuth 2.0
-//! bearer tokens, so the credential is exactly a bare access token, and
-//! minting or refreshing it is the caller's responsibility.
+//! bearer tokens, so the credential is the `Authorization` header value
+//! `Bearer <token>`, held as a `SecretString`, and minting or refreshing
+//! the token is the caller's responsibility.
 //!
 //! ## Logging
 //!
-//! Coroutines pair a `debug!` lifecycle line with one `trace!` per
-//! input variable in `new()`, and a `debug!` plus `trace!("out: ...")`
-//! when `resume` completes; the crate never logs above `debug!`.
+//! Coroutines pair a `debug!` lifecycle line with one `trace!` per input
+//! variable when they start, request bodies apart (the task or the task
+//! list a write sends is never logged), and a `debug!` plus
+//! `trace!("out: ...")` when they complete, the parsed response included
+//! (the task or the task list the server returns); the crate never logs
+//! above `debug!`. A URL is logged through io-http's `HttpUrlLog`: its
+//! userinfo marked `[REDACTED]@`, its query values redacted behind their
+//! keys.
 //!
 //! ## Example
 //!
-//! Running a coroutine against a caller-owned TLS stream:
+//! A host answering `HttpSend` itself, with an HTTP stack of its own,
+//! matches it in its own loop:
 //!
-//! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//!     sync::Arc,
+//! ```rust
+//! # #[cfg(feature = "client")]
+//! # fn main() {
+//! use std::pin::pin;
+//!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
 //! };
-//!
-//! use io_gtasks::{
-//!     coroutine::*,
-//!     v1::rest::tasks::list::{GtasksTasksList, GtasksTasksListParams},
+//! use io_gtasks::v1::rest::tasks::list::{
+//!     GtasksTaskListParams, gtasks_task_list,
 //! };
-//! use io_http::rfc6750::bearer::HttpAuthBearer;
-//! use rustls::{ClientConfig, ClientConnection, StreamOwned};
-//! use rustls_platform_verifier::ConfigVerifierExt;
+//! use io_http::{
+//!     coroutine::{Http, HttpOutput, HttpSendError, HttpSendParams, HttpYield},
+//!     rfc9110::{response::HttpResponse, status::HttpStatusCode},
+//! };
+//! use secrecy::SecretString;
 //!
-//! let config = ClientConfig::with_platform_verifier().unwrap();
-//! let server_name = "tasks.googleapis.com".try_into().unwrap();
-//! let conn = ClientConnection::new(Arc::new(config), server_name).unwrap();
-//! let tcp = TcpStream::connect(("tasks.googleapis.com", 443)).unwrap();
-//! let mut stream = StreamOwned::new(conn, tcp);
+//! /// The platform's own HTTP stack.
+//! fn platform_send(
+//!     params: HttpSendParams,
+//! ) -> Result<HttpResponse, HttpSendError> {
+//!     assert_eq!(params.request.url.path(), "/tasks/v1/lists/@default/tasks");
 //!
-//! let auth = HttpAuthBearer::new("token");
-//! let params = GtasksTasksListParams {
+//!     Ok(HttpResponse {
+//!         status: HttpStatusCode(200),
+//!         version: "HTTP/1.1".into(),
+//!         headers: Vec::new(),
+//!         body: br#"{"items":[{"id":"task-1","title":"Buy milk"}]}"#.to_vec(),
+//!     })
+//! }
+//!
+//! let auth = SecretString::from("Bearer token");
+//! let params = GtasksTaskListParams {
 //!     max_results: Some(100),
 //!     ..Default::default()
 //! };
-//! let mut coroutine =
-//!     GtasksTasksList::new(&auth, "@default", &params).unwrap();
+//! let io = Io::<Http>::new();
+//! let coroutine = pin!(gtasks_task_list(io, &auth, "@default", &params));
+//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
 //!
-//! let mut arg: Option<&[u8]> = None;
-//! let mut buf = [0u8; 8192];
-//! let mut read = Vec::new();
-//!
-//! let out = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         GtasksCoroutineState::Complete(Ok(out)) => break out,
-//!         GtasksCoroutineState::Complete(Err(err)) => panic!("{err}"),
-//!         GtasksCoroutineState::Yielded(GtasksYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             read.clear();
-//!             read.extend_from_slice(&buf[..n]);
-//!             arg = Some(&read);
-//!         }
-//!         GtasksCoroutineState::Yielded(GtasksYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
+//! let tasks = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request: HttpYield::Send(params),
+//!             answer,
+//!         } => answer.reply(HttpOutput::Send(platform_send(params))),
+//!         PumpState::Yielded { .. } => unreachable!("no stream asked"),
+//!         PumpState::Complete(tasks) => break tasks.unwrap(),
 //!     }
 //! };
 //!
-//! for task in &out.response.items {
-//!     println!("{:?}: {:?}", task.due, task.title);
-//! }
+//! assert_eq!(tasks.items[0].title.as_deref(), Some("Buy milk"));
+//! # }
+//! # #[cfg(not(feature = "client"))]
+//! # fn main() {}
 //! ```
 
 extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(feature = "client")]
-pub mod coroutine;
+#[cfg(all(test, feature = "client"))]
+mod script;
 pub mod v1;

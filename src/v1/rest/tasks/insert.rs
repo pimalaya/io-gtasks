@@ -2,67 +2,52 @@
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/insert>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
-use crate::{
-    coroutine::*,
-    gtasks_try,
-    v1::{
-        rest::tasks::GtasksTask,
-        send::{GtasksSend, GtasksSendError, GtasksSendOutput, api_url},
-    },
+use crate::v1::{
+    rest::tasks::GtasksTask,
+    send::{GtasksSendError, gtasks_api_url, gtasks_request_json, gtasks_send},
 };
 
 /// I/O-free coroutine creating a task (`tasks.insert`).
-pub struct GtasksTaskInsert {
-    send: GtasksSend<GtasksTask>,
-}
+///
+/// Sends the `tasks.insert` request from the given task. The request body
+/// is never logged; the task the server returns is, at trace level.
+/// `parent` creates it as a subtask of that task rather than at the top
+/// level, and `previous` right after that sibling rather than first among
+/// its siblings. An assigned task can neither be a parent nor have one.
+pub async fn gtasks_task_insert<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    tasklist_id: &str,
+    task: &GtasksTask,
+    parent: Option<&str>,
+    previous: Option<&str>,
+) -> Result<GtasksTask, GtasksSendError> {
+    debug!("prepare task for creation");
+    trace!("tasklist_id: {tasklist_id:?}");
+    trace!("parent: {parent:?}");
+    trace!("previous: {previous:?}");
 
-impl GtasksTaskInsert {
-    /// Builds the `tasks.insert` request from the given task.
-    ///
-    /// `parent` creates it as a subtask of that task rather than at the
-    /// top level, and `previous` right after that sibling rather than
-    /// first among its siblings. An assigned task can neither be a
-    /// parent nor have one.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        tasklist_id: &str,
-        task: &GtasksTask,
-        parent: Option<&str>,
-        previous: Option<&str>,
-    ) -> Result<Self, GtasksSendError> {
-        debug!("prepare task for creation");
-        trace!("tasklist_id: {tasklist_id:?}");
-        trace!("task: {task:?}");
-        trace!("parent: {parent:?}");
-        trace!("previous: {previous:?}");
+    let mut url = gtasks_api_url(&["lists", tasklist_id, "tasks"])?;
 
-        let mut url = api_url(["lists", tasklist_id, "tasks"])?;
-
-        if let Some(parent) = parent {
-            url.query_pairs_mut().append_pair("parent", parent);
-        }
-
-        if let Some(previous) = previous {
-            url.query_pairs_mut().append_pair("previous", previous);
-        }
-
-        let send = GtasksSend::post_json(auth, url, task)?;
-
-        Ok(Self { send })
+    if let Some(parent) = parent {
+        url.query_pairs_mut().append_pair("parent", parent);
     }
-}
 
-impl GtasksCoroutine for GtasksTaskInsert {
-    type Yield = GtasksYield;
-    type Return = Result<GtasksSendOutput<GtasksTask>, GtasksSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GtasksCoroutineState<Self::Yield, Self::Return> {
-        let out = gtasks_try!(&mut self.send, arg);
-        debug!("task created");
-        trace!("out: {out:?}");
-        GtasksCoroutineState::Complete(Ok(out))
+    if let Some(previous) = previous {
+        url.query_pairs_mut().append_pair("previous", previous);
     }
+
+    let request = gtasks_request_json(http_auth, "POST", url, task, None)?;
+
+    let out = gtasks_send(io, request).await?;
+
+    debug!("task created");
+    trace!("out: {out:?}");
+
+    Ok(out)
 }

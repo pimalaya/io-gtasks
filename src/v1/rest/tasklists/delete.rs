@@ -2,43 +2,34 @@
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasklists/delete>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
-use crate::{
-    coroutine::*,
-    gtasks_try,
-    v1::send::{GtasksNoResponse, GtasksSend, GtasksSendError, GtasksSendOutput, api_url},
+use crate::v1::send::{
+    GtasksNoResponse, GtasksSendError, gtasks_api_url, gtasks_request, gtasks_send,
 };
 
 /// I/O-free coroutine deleting a task list (`tasklists.delete`).
-pub struct GtasksTaskListDelete {
-    send: GtasksSend<GtasksNoResponse>,
-}
+///
+/// Sends the `tasklists.delete` request for the given task list id. The
+/// default list of the user cannot be deleted.
+pub async fn gtasks_tasklist_delete<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    tasklist_id: &str,
+) -> Result<GtasksNoResponse, GtasksSendError> {
+    debug!("prepare task list deletion");
+    trace!("tasklist_id: {tasklist_id:?}");
 
-impl GtasksTaskListDelete {
-    /// Builds the `tasklists.delete` request for the given task list id.
-    ///
-    /// The default list of the user cannot be deleted.
-    pub fn new(auth: &HttpAuthBearer, tasklist_id: &str) -> Result<Self, GtasksSendError> {
-        debug!("prepare task list deletion");
-        trace!("tasklist_id: {tasklist_id:?}");
+    let url = gtasks_api_url(&["users", "@me", "lists", tasklist_id])?;
+    let request = gtasks_request(http_auth, "DELETE", url)?;
 
-        let url = api_url(["users", "@me", "lists", tasklist_id])?;
-        let send = GtasksSend::delete(auth, url);
+    let out = gtasks_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("task list deleted");
+    trace!("out: {out:?}");
 
-impl GtasksCoroutine for GtasksTaskListDelete {
-    type Yield = GtasksYield;
-    type Return = Result<GtasksSendOutput<GtasksNoResponse>, GtasksSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GtasksCoroutineState<Self::Yield, Self::Return> {
-        let out = gtasks_try!(&mut self.send, arg);
-        debug!("task list deleted");
-        trace!("out: {out:?}");
-        GtasksCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

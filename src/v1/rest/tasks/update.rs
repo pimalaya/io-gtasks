@@ -2,58 +2,45 @@
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/update>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
-use crate::{
-    coroutine::*,
-    gtasks_try,
-    v1::{
-        rest::tasks::GtasksTask,
-        send::{GtasksSend, GtasksSendError, GtasksSendOutput, api_url},
-    },
+use crate::v1::{
+    rest::tasks::GtasksTask,
+    send::{GtasksSendError, gtasks_api_url, gtasks_request_json, gtasks_send},
 };
 
 /// I/O-free coroutine replacing a task (`tasks.update`).
-pub struct GtasksTaskUpdate {
-    send: GtasksSend<GtasksTask>,
-}
+///
+/// Sends the `tasks.update` request, replacing the task of the given id
+/// as a whole: every writable field the task leaves unset is cleared. The
+/// request body is never logged; the task the server returns is, at trace
+/// level.
+///
+/// `if_match` gates the write on the etag a read returned, so a
+/// concurrent change comes back as HTTP 412 rather than being
+/// overwritten; `None` overwrites unconditionally.
+pub async fn gtasks_task_update<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    tasklist_id: &str,
+    task_id: &str,
+    task: &GtasksTask,
+    if_match: Option<&str>,
+) -> Result<GtasksTask, GtasksSendError> {
+    debug!("prepare task for update");
+    trace!("tasklist_id: {tasklist_id:?}");
+    trace!("task_id: {task_id:?}");
 
-impl GtasksTaskUpdate {
-    /// Builds the `tasks.update` request, replacing the task of the
-    /// given id as a whole: every writable field the task leaves unset
-    /// is cleared.
-    ///
-    /// `if_match` gates the write on the etag a read returned, so a
-    /// concurrent change comes back as HTTP 412 rather than being
-    /// overwritten; `None` overwrites unconditionally.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        tasklist_id: &str,
-        task_id: &str,
-        task: &GtasksTask,
-        if_match: Option<&str>,
-    ) -> Result<Self, GtasksSendError> {
-        debug!("prepare task for update");
-        trace!("tasklist_id: {tasklist_id:?}");
-        trace!("task_id: {task_id:?}");
-        trace!("task: {task:?}");
+    let url = gtasks_api_url(&["lists", tasklist_id, "tasks", task_id])?;
+    let request = gtasks_request_json(http_auth, "PUT", url, task, if_match)?;
 
-        let url = api_url(["lists", tasklist_id, "tasks", task_id])?;
-        let send = GtasksSend::put_json_if_match(auth, url, task, if_match)?;
+    let out = gtasks_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("task updated");
+    trace!("out: {out:?}");
 
-impl GtasksCoroutine for GtasksTaskUpdate {
-    type Yield = GtasksYield;
-    type Return = Result<GtasksSendOutput<GtasksTask>, GtasksSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GtasksCoroutineState<Self::Yield, Self::Return> {
-        let out = gtasks_try!(&mut self.send, arg);
-        debug!("task updated");
-        trace!("out: {out:?}");
-        GtasksCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

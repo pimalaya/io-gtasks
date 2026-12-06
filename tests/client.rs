@@ -1,114 +1,140 @@
-//! Offline coverage of the standard blocking client: its methods run
-//! against a scripted stream replaying canned HTTP responses, plus the
-//! error paths a real stream can take.
-
-#![cfg(feature = "std")]
+//! Offline coverage of the client trait pair: its methods run over a
+//! scripted implementor answering each request inside io-http's real
+//! layer with canned HTTP responses, plus the error paths a real network
+//! can take, and the std client's redacting `Debug`.
 
 mod common;
 
-use std::{
-    collections::VecDeque,
-    io::{Error as IoError, Read, Result as IoResult, Write},
-};
+use std::{collections::VecDeque, future::Future, pin::pin};
 
 use common::*;
+use io_free::{
+    buffer::{HostBuffers, ReadBuffers},
+    io::Io,
+    net::{Handle, Net, NetError, NetOutput, NetRead, NetYield},
+    pump::{Pump, PumpState},
+};
 use io_gtasks::v1::{
-    client::{GtasksClientStd, GtasksClientStdError},
+    client::{GtasksClient, GtasksClientError},
     field::GtasksField,
     rest::{
         tasklists::GtasksTaskList,
         tasks::{GtasksTask, r#move::GtasksTaskMoveParams},
     },
 };
+use io_http::{
+    coroutine::HttpSendError,
+    layer::{HttpLayer, http_layer},
+};
+use secrecy::SecretString;
 
-/// Stream replaying canned HTTP responses: each read pops and serves
-/// the next response whole; each write is recorded as one request so a
-/// test can assert on the requests the client produced.
-struct ScriptedStream {
+/// Client whose network replays canned HTTP responses: each read serves
+/// the next response whole, each run records the bytes it wrote as one
+/// request, so a test asserts on the requests the methods produced.
+struct Scripted {
     responses: VecDeque<Vec<u8>>,
     requests: Vec<String>,
+    failing: bool,
+    http_auth: SecretString,
 }
 
-impl ScriptedStream {
+impl Scripted {
     fn new(responses: impl IntoIterator<Item = Vec<u8>>) -> Self {
         Self {
             responses: responses.into_iter().collect(),
             requests: Vec::new(),
+            failing: false,
+            http_auth: auth(),
         }
     }
+
+    /// A client whose network fails every read.
+    fn failing() -> Self {
+        Self {
+            failing: true,
+            ..Self::new([])
+        }
+    }
+
+    /// The request line of each request the client wrote.
+    fn request_lines(&self) -> Vec<String> {
+        self.requests
+            .iter()
+            .map(|request| String::from(request_line(request)))
+            .collect()
+    }
 }
 
-impl Read for ScriptedStream {
-    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-        let Some(response) = self.responses.pop_front() else {
-            return Ok(0);
+impl GtasksClient for Scripted {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GtasksClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        GtasksClientError: From<E>,
+    {
+        let inner = pin!(coroutine);
+        let mut layer = HttpLayer::default();
+        layer.probe = false;
+        let outer = pin!(http_layer(Io::<Net>::new(), inner, &mut layer));
+        let mut buffers = ReadBuffers::new(64, 64 * 1024);
+        let mut pump = Pump::<Net, _, _>::new(outer, &mut buffers);
+        let mut written = Vec::new();
+
+        let output = loop {
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            match request {
+                NetYield::Connect(_) => answer.reply(NetOutput::Connect(Ok(Handle(0)))),
+                NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
+                NetYield::Write((_, bytes)) => {
+                    written.extend_from_slice(&bytes);
+                    answer.reply(NetOutput::Write(Ok(())));
+                }
+                NetYield::Close(handle) => {
+                    answer.buffers().remove(handle);
+                    answer.reply(NetOutput::Close(Ok(())));
+                }
+                NetYield::Read(_) if self.failing => {
+                    answer.fail::<NetRead>(NetError::Eof);
+                }
+                NetYield::Read((handle, _)) => {
+                    let response = self.responses.pop_front().unwrap_or_default();
+                    let mut rest = response.as_slice();
+
+                    loop {
+                        let spare = answer.spare(handle).expect("read buffer full");
+                        let n = spare.len().min(rest.len());
+                        spare[..n].copy_from_slice(&rest[..n]);
+                        rest = &rest[n..];
+
+                        if rest.is_empty() {
+                            answer.filled(handle, n);
+                            break;
+                        }
+
+                        answer.buffers().filled(handle, n);
+                    }
+                }
+            }
         };
 
-        assert!(response.len() <= buf.len(), "scripted response too large");
-        buf[..response.len()].copy_from_slice(&response);
-        Ok(response.len())
-    }
-}
-
-impl Write for ScriptedStream {
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
         self.requests
-            .push(String::from_utf8_lossy(buf).into_owned());
-        Ok(buf.len())
+            .push(String::from_utf8_lossy(&written).into_owned());
+
+        Ok(output?)
     }
 
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
+    fn http_auth(&self) -> &SecretString {
+        &self.http_auth
     }
-}
-
-/// Stream failing every read, to surface I/O errors out of the client.
-struct FailingStream;
-
-impl Read for FailingStream {
-    fn read(&mut self, _: &mut [u8]) -> IoResult<usize> {
-        Err(IoError::other("scripted read failure"))
-    }
-}
-
-impl Write for FailingStream {
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
-    }
-}
-
-/// Client whose stream serves the given responses in order.
-fn client(responses: Vec<Vec<u8>>) -> GtasksClientStd {
-    GtasksClientStd::new(ScriptedStream::new(responses), "fake-token")
-}
-
-/// The requests the client wrote to its scripted stream, in order.
-fn requests(client: &mut GtasksClientStd) -> Vec<String> {
-    let stream = client
-        .stream
-        .as_any_mut()
-        .downcast_mut::<ScriptedStream>()
-        .expect("the client still owns its scripted stream");
-
-    stream.requests.clone()
-}
-
-/// The request line of each request the client wrote.
-fn request_lines(client: &mut GtasksClientStd) -> Vec<String> {
-    requests(client)
-        .iter()
-        .map(|request| String::from(request_line(request)))
-        .collect()
 }
 
 #[test]
 fn walks_a_task_list_lifecycle() {
     let list = r#"{"id":"list-1","title":"Groceries"}"#;
-    let mut client = client(vec![
+    let mut client = Scripted::new([
         json_response("200 OK", &format!(r#"{{"items":[{list}]}}"#)),
         json_response("200 OK", list),
         json_response("200 OK", list),
@@ -121,7 +147,7 @@ fn walks_a_task_list_lifecycle() {
         ..Default::default()
     };
 
-    let listed = client.tasklists_list(&Default::default()).unwrap().response;
+    let listed = client.tasklist_list(&Default::default()).unwrap();
     assert_eq!(listed.items.len(), 1);
 
     client.tasklist_get("list-1").unwrap();
@@ -131,7 +157,7 @@ fn walks_a_task_list_lifecycle() {
     client.tasklist_delete("list-1").unwrap();
 
     assert_eq!(
-        request_lines(&mut client),
+        client.request_lines(),
         [
             "GET /tasks/v1/users/@me/lists",
             "GET /tasks/v1/users/@me/lists/list-1",
@@ -146,7 +172,7 @@ fn walks_a_task_list_lifecycle() {
 #[test]
 fn walks_a_task_lifecycle() {
     let task = r#"{"id":"task-1","title":"Buy milk"}"#;
-    let mut client = client(vec![
+    let mut client = Scripted::new([
         json_response("200 OK", &format!(r#"{{"items":[{task}]}}"#)),
         json_response("200 OK", task),
         json_response("200 OK", task),
@@ -165,10 +191,7 @@ fn walks_a_task_lifecycle() {
         ..Default::default()
     };
 
-    let listed = client
-        .tasks_list("list-1", &Default::default())
-        .unwrap()
-        .response;
+    let listed = client.task_list("list-1", &Default::default()).unwrap();
     assert_eq!(listed.items.len(), 1);
 
     client.task_get("list-1", "task-1").unwrap();
@@ -183,10 +206,10 @@ fn walks_a_task_lifecycle() {
         .task_move("list-1", "task-1", &to_other_list)
         .unwrap();
     client.task_delete("list-1", "task-1", None).unwrap();
-    client.tasks_clear("list-1").unwrap();
+    client.task_clear("list-1").unwrap();
 
     assert_eq!(
-        request_lines(&mut client),
+        client.request_lines(),
         [
             "GET /tasks/v1/lists/list-1/tasks",
             "GET /tasks/v1/lists/list-1/tasks/task-1",
@@ -199,8 +222,9 @@ fn walks_a_task_lifecycle() {
         ]
     );
 
-    let guarded: Vec<_> = requests(&mut client)
-        .into_iter()
+    let guarded: Vec<_> = client
+        .requests
+        .iter()
         .filter(|request| request.contains("If-Match: \"tag-1\""))
         .collect();
     assert_eq!(guarded.len(), 1);
@@ -210,44 +234,141 @@ fn walks_a_task_lifecycle() {
 #[test]
 fn surfaces_an_api_error() {
     let body = r#"{"error":{"code":404,"message":"Not Found"}}"#;
-    let mut client = client(vec![json_response("404 Not Found", body)]);
+    let mut client = Scripted::new([json_response("404 Not Found", body)]);
 
     let Err(err) = client.tasklist_get("missing") else {
         panic!("expected an API error");
     };
 
     assert!(
-        matches!(&err, GtasksClientStdError::Send(send) if send.status() == Some(404)),
+        matches!(&err, GtasksClientError::Send(send) if send.status() == Some(404)),
         "got: {err}"
+    );
+    assert!(err.http_send_error().is_none(), "got: {err:?}");
+}
+
+/// A network failing under a method reads as an exchange failure, which
+/// a caller tells from a refusal of the API.
+#[test]
+fn surfaces_a_stream_failure() {
+    let mut client = Scripted::failing();
+
+    let Err(err) = client.tasklist_get("@default") else {
+        panic!("expected a network error");
+    };
+
+    assert!(
+        matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
+        "got: {err:?}"
     );
 }
 
-#[test]
-fn surfaces_a_stream_failure() {
-    let mut client = GtasksClientStd::new(FailingStream, "fake-token");
-
-    let Err(err) = client.tasklist_get("@default") else {
-        panic!("expected an I/O error");
-    };
-
-    assert!(matches!(err, GtasksClientStdError::Io(_)), "got: {err}");
-}
-
-#[test]
-fn swaps_its_stream() {
-    let mut client = GtasksClientStd::new(FailingStream, "fake-token");
-    client.set_stream(ScriptedStream::new([json_response("200 OK", "{}")]));
-
-    client
-        .tasklist_get("@default")
-        .expect("tasklist get after the swap");
-}
-
+#[cfg(feature = "std")]
 #[test]
 fn keeps_the_token_out_of_its_debug_output() {
-    let client = client(vec![]);
+    use io_gtasks::v1::client::GtasksClientStd;
+
+    let client = GtasksClientStd::new(auth(), Default::default());
     let debug = format!("{client:?}");
 
     assert!(debug.contains("GtasksClientStd"), "got: {debug}");
     assert!(!debug.contains("fake-token"), "got: {debug}");
+}
+
+/// Client of the std tests: no proxy, so the environment cannot divert
+/// a loopback connection.
+#[cfg(feature = "std")]
+fn std_client() -> io_gtasks::v1::client::GtasksClientStd {
+    use io_gtasks::v1::client::{GtasksClientStd, GtasksClientStdOptions};
+    use pimalaya_stream::proxy::Proxy;
+
+    let opts = GtasksClientStdOptions {
+        proxy: Proxy::None,
+        ..Default::default()
+    };
+
+    GtasksClientStd::new(auth(), opts)
+}
+
+/// The std client runs a coroutine over a real connection: `raw` takes
+/// any URL, so a loopback server sees the request line and the
+/// credential, and its answer comes back parsed.
+#[cfg(feature = "std")]
+#[test]
+fn std_client_runs_raw_over_loopback() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    use io_gtasks::v1::send::gtasks_request;
+    use url::Url;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 4096];
+
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut buf).unwrap();
+            assert!(n > 0, "connection closed mid-request");
+            req.extend_from_slice(&buf[..n]);
+        }
+
+        let body = r#"{"items":[]}"#;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(reply.as_bytes()).unwrap();
+        String::from_utf8_lossy(&req).into_owned()
+    });
+
+    let mut client = std_client();
+    let url = format!("http://127.0.0.1:{port}/tasks/v1/users/@me/lists");
+    let url = Url::parse(&url).unwrap();
+    let request = gtasks_request(client.http_auth(), "GET", url).unwrap();
+    let out: serde_json::Value = client.raw(request).unwrap();
+
+    assert_eq!(out, serde_json::json!({"items": []}));
+
+    let req = server.join().unwrap();
+
+    assert!(
+        req.starts_with("GET /tasks/v1/users/@me/lists HTTP/1.1\r\n"),
+        "got: {req}"
+    );
+    assert!(
+        req.contains("Authorization: Bearer fake-token\r\n"),
+        "got: {req}"
+    );
+}
+
+/// A port nobody listens on fails the std client before any byte of the
+/// request is written: a connect error, never a network one.
+#[cfg(feature = "std")]
+#[test]
+fn std_client_connect_failure_is_a_send_error() {
+    use std::net::TcpListener;
+
+    use io_gtasks::v1::send::gtasks_request;
+    use url::Url;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mut client = std_client();
+    let url = Url::parse(&format!("http://127.0.0.1:{port}/x")).unwrap();
+    let request = gtasks_request(client.http_auth(), "GET", url).unwrap();
+    let err = client.raw::<serde_json::Value>(request).unwrap_err();
+
+    assert!(
+        matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
+        "got: {err:?}"
+    );
 }

@@ -2,24 +2,22 @@
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasklists/list>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 
-use crate::{
-    coroutine::*,
-    gtasks_try,
-    v1::{
-        query::append_query_pairs,
-        rest::tasklists::GtasksTaskLists,
-        send::{GtasksSend, GtasksSendError, GtasksSendOutput, api_url},
-    },
+use crate::v1::{
+    query::append_query_pairs,
+    rest::tasklists::GtasksTaskLists,
+    send::{GtasksSendError, gtasks_api_url, gtasks_request, gtasks_send},
 };
 
 /// Query parameters for listing task lists (`tasklists.list`).
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GtasksTaskListsListParams<'a> {
+pub struct GtasksTasklistListParams<'a> {
     /// The maximum number of task lists to return per page, 1000 by
     /// default and at most.
     pub max_results: Option<u32>,
@@ -29,37 +27,25 @@ pub struct GtasksTaskListsListParams<'a> {
 
 /// I/O-free coroutine listing the task lists of the user
 /// (`tasklists.list`).
-pub struct GtasksTaskListsList {
-    send: GtasksSend<GtasksTaskLists>,
-}
+///
+/// Sends the `tasklists.list` request from the given query parameters.
+pub async fn gtasks_tasklist_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    params: &GtasksTasklistListParams<'_>,
+) -> Result<GtasksTaskLists, GtasksSendError> {
+    debug!("prepare task lists listing");
+    trace!("params: {params:?}");
 
-impl GtasksTaskListsList {
-    /// Builds the `tasklists.list` request from the given query
-    /// parameters.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        params: &GtasksTaskListsListParams,
-    ) -> Result<Self, GtasksSendError> {
-        debug!("prepare task lists listing");
-        trace!("params: {params:?}");
+    let mut url = gtasks_api_url(&["users", "@me", "lists"])?;
+    append_query_pairs(&mut url, params);
 
-        let mut url = api_url(["users", "@me", "lists"])?;
-        append_query_pairs(&mut url, params);
+    let request = gtasks_request(http_auth, "GET", url)?;
 
-        let send = GtasksSend::get(auth, url);
+    let out = gtasks_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("task lists listed");
+    trace!("out: {out:?}");
 
-impl GtasksCoroutine for GtasksTaskListsList {
-    type Yield = GtasksYield;
-    type Return = Result<GtasksSendOutput<GtasksTaskLists>, GtasksSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GtasksCoroutineState<Self::Yield, Self::Return> {
-        let out = gtasks_try!(&mut self.send, arg);
-        debug!("task lists listed");
-        trace!("out: {out:?}");
-        GtasksCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

@@ -2,50 +2,36 @@
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/get>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 
-use crate::{
-    coroutine::*,
-    gtasks_try,
-    v1::{
-        rest::tasks::GtasksTask,
-        send::{GtasksSend, GtasksSendError, GtasksSendOutput, api_url},
-    },
+use crate::v1::{
+    rest::tasks::GtasksTask,
+    send::{GtasksSendError, gtasks_api_url, gtasks_request, gtasks_send},
 };
 
 /// I/O-free coroutine getting a task by id (`tasks.get`).
-pub struct GtasksTaskGet {
-    send: GtasksSend<GtasksTask>,
-}
+///
+/// Sends the `tasks.get` request for the given task list and task id.
+pub async fn gtasks_task_get<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    tasklist_id: &str,
+    task_id: &str,
+) -> Result<GtasksTask, GtasksSendError> {
+    debug!("prepare task retrieval");
+    trace!("tasklist_id: {tasklist_id:?}");
+    trace!("task_id: {task_id:?}");
 
-impl GtasksTaskGet {
-    /// Builds the `tasks.get` request for the given task list and task
-    /// id.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        tasklist_id: &str,
-        task_id: &str,
-    ) -> Result<Self, GtasksSendError> {
-        debug!("prepare task retrieval");
-        trace!("tasklist_id: {tasklist_id:?}");
-        trace!("task_id: {task_id:?}");
+    let url = gtasks_api_url(&["lists", tasklist_id, "tasks", task_id])?;
+    let request = gtasks_request(http_auth, "GET", url)?;
 
-        let url = api_url(["lists", tasklist_id, "tasks", task_id])?;
-        let send = GtasksSend::get(auth, url);
+    let out = gtasks_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("task retrieved");
+    trace!("out: {out:?}");
 
-impl GtasksCoroutine for GtasksTaskGet {
-    type Yield = GtasksYield;
-    type Return = Result<GtasksSendOutput<GtasksTask>, GtasksSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GtasksCoroutineState<Self::Yield, Self::Return> {
-        let out = gtasks_try!(&mut self.send, arg);
-        debug!("task retrieved");
-        trace!("out: {out:?}");
-        GtasksCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

@@ -8,14 +8,14 @@ use io_gtasks::v1::{
     field::GtasksField,
     rest::tasks::{
         GtasksSurfaceType, GtasksTask, GtasksTaskStatus,
-        clear::GtasksTasksClear,
-        delete::GtasksTaskDelete,
-        get::GtasksTaskGet,
-        insert::GtasksTaskInsert,
-        list::{GtasksTasksList, GtasksTasksListParams},
-        r#move::{GtasksTaskMove, GtasksTaskMoveParams},
-        patch::GtasksTaskPatch,
-        update::GtasksTaskUpdate,
+        clear::gtasks_task_clear,
+        delete::gtasks_task_delete,
+        get::gtasks_task_get,
+        insert::gtasks_task_insert,
+        list::{GtasksTaskListParams, gtasks_task_list},
+        r#move::{GtasksTaskMoveParams, gtasks_task_move},
+        patch::gtasks_task_patch,
+        update::gtasks_task_update,
     },
 };
 
@@ -53,7 +53,7 @@ fn titled(title: &str) -> GtasksTask {
 
 #[test]
 fn lists_tasks_with_every_filter() {
-    let params = GtasksTasksListParams {
+    let params = GtasksTaskListParams {
         completed_max: Some("2026-11-30T00:00:00Z"),
         completed_min: Some("2026-11-01T00:00:00Z"),
         due_max: Some("2026-12-31T00:00:00Z"),
@@ -67,12 +67,14 @@ fn lists_tasks_with_every_filter() {
         updated_min: Some("2026-11-06T07:52:00.000Z"),
     };
     let body = format!(r#"{{"kind":"tasks#tasks","items":[{TASK}],"nextPageToken":"page-3"}}"#);
-    let mut coroutine = GtasksTasksList::new(&auth(), "list-1", &params).unwrap();
-    let (request, ret) = expect_exchange(&mut coroutine, &json_response("200 OK", &body));
+    let (request, ret) = exchange(
+        gtasks_task_list(IO, &auth(), "list-1", &params),
+        &json_response("200 OK", &body),
+    );
     let out = ret.unwrap();
 
-    assert_eq!(out.response.items.len(), 1);
-    assert_eq!(out.response.next_page_token.as_deref(), Some("page-3"));
+    assert_eq!(out.items.len(), 1);
+    assert_eq!(out.next_page_token.as_deref(), Some("page-3"));
 
     assert!(request_line(&request).starts_with("GET /tasks/v1/lists/list-1/tasks?"));
 
@@ -93,23 +95,27 @@ fn lists_tasks_with_every_filter() {
     }
 }
 
+/// The false flags stay off the wire, and so does an unset `showCompleted`,
+/// whose server default is true.
 #[test]
 fn lists_tasks_without_a_query() {
-    let mut coroutine = GtasksTasksList::new(&auth(), "@default", &Default::default()).unwrap();
-    let (request, ret) = expect_exchange(&mut coroutine, &json_response("200 OK", "{}"));
+    let (request, ret) = exchange(
+        gtasks_task_list(IO, &auth(), "@default", &Default::default()),
+        &json_response("200 OK", "{}"),
+    );
 
-    assert!(ret.unwrap().response.items.is_empty());
+    assert!(ret.unwrap().items.is_empty());
 
-    // NOTE: the false flags stay off the wire, and so does an unset
-    // showCompleted, whose server default is true.
     assert_eq!(request_line(&request), "GET /tasks/v1/lists/@default/tasks");
 }
 
 #[test]
 fn gets_a_task_with_every_field() {
-    let mut coroutine = GtasksTaskGet::new(&auth(), "list-1", "task-1").unwrap();
-    let (request, ret) = expect_exchange(&mut coroutine, &json_response("200 OK", TASK));
-    let task = ret.unwrap().response;
+    let (request, ret) = exchange(
+        gtasks_task_get(IO, &auth(), "list-1", "task-1"),
+        &json_response("200 OK", TASK),
+    );
+    let task = ret.unwrap();
 
     assert_eq!(
         request_line(&request),
@@ -154,10 +160,12 @@ fn gets_a_task_with_every_field() {
 
 #[test]
 fn reads_a_minimal_task_as_unset_fields() {
-    let mut coroutine = GtasksTaskGet::new(&auth(), "list-1", "task-1").unwrap();
     let body = r#"{"id":"task-1","title":"","status":"needsAction","links":[]}"#;
-    let (_, ret) = expect_exchange(&mut coroutine, &json_response("200 OK", body));
-    let task = ret.unwrap().response;
+    let (_, ret) = exchange(
+        gtasks_task_get(IO, &auth(), "list-1", "task-1"),
+        &json_response("200 OK", body),
+    );
+    let task = ret.unwrap();
 
     assert_eq!(task.title, GtasksField::Set(String::new()));
     assert_eq!(task.status, GtasksField::Set(GtasksTaskStatus::NeedsAction));
@@ -175,9 +183,10 @@ fn inserts_a_subtask_after_a_sibling() {
         due: GtasksField::Set(String::from("2026-11-10T00:00:00.000Z")),
         ..titled("Buy milk")
     };
-    let mut coroutine =
-        GtasksTaskInsert::new(&auth(), "list-1", &task, Some("task-0"), Some("task-9")).unwrap();
-    let (request, ret) = expect_exchange(&mut coroutine, &json_response("200 OK", TASK));
+    let (request, ret) = exchange(
+        gtasks_task_insert(IO, &auth(), "list-1", &task, Some("task-0"), Some("task-9")),
+        &json_response("200 OK", TASK),
+    );
 
     ret.unwrap();
 
@@ -193,8 +202,10 @@ fn inserts_a_subtask_after_a_sibling() {
 
 #[test]
 fn inserts_a_top_level_task() {
-    let mut coroutine = GtasksTaskInsert::new(&auth(), "list-1", &titled("a"), None, None).unwrap();
-    let (request, _) = expect_exchange(&mut coroutine, &json_response("200 OK", TASK));
+    let (request, _) = exchange(
+        gtasks_task_insert(IO, &auth(), "list-1", &titled("a"), None, None),
+        &json_response("200 OK", TASK),
+    );
 
     assert_eq!(request_line(&request), "POST /tasks/v1/lists/list-1/tasks");
 }
@@ -206,9 +217,10 @@ fn updates_a_task_under_a_guard() {
         status: GtasksField::Set(GtasksTaskStatus::NeedsAction),
         ..titled("Buy milk")
     };
-    let mut coroutine =
-        GtasksTaskUpdate::new(&auth(), "list-1", "task-1", &task, Some("\"tag-1\"")).unwrap();
-    let (request, ret) = expect_exchange(&mut coroutine, &json_response("200 OK", TASK));
+    let (request, ret) = exchange(
+        gtasks_task_update(IO, &auth(), "list-1", "task-1", &task, Some("\"tag-1\"")),
+        &json_response("200 OK", TASK),
+    );
 
     ret.unwrap();
 
@@ -232,8 +244,10 @@ fn patches_a_task_clearing_what_is_null() {
         status: GtasksField::Set(GtasksTaskStatus::NeedsAction),
         ..Default::default()
     };
-    let mut coroutine = GtasksTaskPatch::new(&auth(), "list-1", "task-1", &task, None).unwrap();
-    let (request, ret) = expect_exchange(&mut coroutine, &json_response("200 OK", TASK));
+    let (request, ret) = exchange(
+        gtasks_task_patch(IO, &auth(), "list-1", "task-1", &task, None),
+        &json_response("200 OK", TASK),
+    );
 
     ret.unwrap();
 
@@ -250,8 +264,10 @@ fn patches_a_task_clearing_what_is_null() {
 
 #[test]
 fn deletes_a_task() {
-    let mut coroutine = GtasksTaskDelete::new(&auth(), "list-1", "task-1", None).unwrap();
-    let (request, ret) = expect_exchange(&mut coroutine, &empty_response("204 No Content"));
+    let (request, ret) = exchange(
+        gtasks_task_delete(IO, &auth(), "list-1", "task-1", None),
+        &empty_response("204 No Content"),
+    );
 
     ret.unwrap();
 
@@ -268,10 +284,12 @@ fn moves_a_task_to_another_list() {
         previous: Some("task-9"),
         destination_tasklist: Some("list-2"),
     };
-    let mut coroutine = GtasksTaskMove::new(&auth(), "list-1", "task-1", &params).unwrap();
-    let (request, ret) = expect_exchange(&mut coroutine, &json_response("200 OK", TASK));
+    let (request, ret) = exchange(
+        gtasks_task_move(IO, &auth(), "list-1", "task-1", &params),
+        &json_response("200 OK", TASK),
+    );
 
-    assert_eq!(ret.unwrap().response.id.as_deref(), Some("task-1"));
+    assert_eq!(ret.unwrap().id.as_deref(), Some("task-1"));
 
     assert_eq!(
         request_line(&request),
@@ -282,9 +300,10 @@ fn moves_a_task_to_another_list() {
 
 #[test]
 fn moves_a_task_first_at_the_top_level() {
-    let mut coroutine =
-        GtasksTaskMove::new(&auth(), "list-1", "task-1", &Default::default()).unwrap();
-    let (request, _) = expect_exchange(&mut coroutine, &json_response("200 OK", TASK));
+    let (request, _) = exchange(
+        gtasks_task_move(IO, &auth(), "list-1", "task-1", &Default::default()),
+        &json_response("200 OK", TASK),
+    );
 
     assert_eq!(
         request_line(&request),
@@ -294,8 +313,10 @@ fn moves_a_task_first_at_the_top_level() {
 
 #[test]
 fn clears_the_completed_tasks_of_a_list() {
-    let mut coroutine = GtasksTasksClear::new(&auth(), "list-1").unwrap();
-    let (request, ret) = expect_exchange(&mut coroutine, &empty_response("204 No Content"));
+    let (request, ret) = exchange(
+        gtasks_task_clear(IO, &auth(), "list-1"),
+        &empty_response("204 No Content"),
+    );
 
     ret.unwrap();
 
@@ -306,9 +327,11 @@ fn clears_the_completed_tasks_of_a_list() {
 fn reads_an_unknown_status_without_failing_the_page() {
     let body =
         r#"{"items":[{"id":"task-1","status":"inProgress"},{"id":"task-2","status":"completed"}]}"#;
-    let mut coroutine = GtasksTasksList::new(&auth(), "list-1", &Default::default()).unwrap();
-    let (_, ret) = expect_exchange(&mut coroutine, &json_response("200 OK", body));
-    let items = ret.unwrap().response.items;
+    let (_, ret) = exchange(
+        gtasks_task_list(IO, &auth(), "list-1", &Default::default()),
+        &json_response("200 OK", body),
+    );
+    let items = ret.unwrap().items;
 
     assert_eq!(items.len(), 2);
     assert_eq!(
@@ -325,8 +348,10 @@ fn reads_an_unknown_status_without_failing_the_page() {
 fn leaves_an_unknown_status_out_of_a_write() {
     let task: GtasksTask =
         serde_json::from_str(r#"{"title":"Buy milk","status":"inProgress"}"#).unwrap();
-    let mut coroutine = GtasksTaskUpdate::new(&auth(), "list-1", "task-1", &task, None).unwrap();
-    let (request, _) = expect_exchange(&mut coroutine, &json_response("200 OK", "{}"));
+    let (request, _) = exchange(
+        gtasks_task_update(IO, &auth(), "list-1", "task-1", &task, None),
+        &json_response("200 OK", "{}"),
+    );
 
     assert_eq!(request_body(&request), r#"{"title":"Buy milk"}"#);
 }

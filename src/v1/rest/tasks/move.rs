@@ -2,18 +2,18 @@
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/move>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use alloc::vec::Vec;
+
+use io_free::{io::Io, vocab::Yields};
+use io_http::coroutine::HttpSend;
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 
-use crate::{
-    coroutine::*,
-    gtasks_try,
-    v1::{
-        query::append_query_pairs,
-        rest::tasks::GtasksTask,
-        send::{GtasksSend, GtasksSendError, GtasksSendOutput, api_url},
-    },
+use crate::v1::{
+    query::append_query_pairs,
+    rest::tasks::GtasksTask,
+    send::{GtasksSendError, gtasks_api_url, gtasks_request_with, gtasks_send},
 };
 
 /// Query parameters for moving a task (`tasks.move`).
@@ -38,41 +38,30 @@ pub struct GtasksTaskMoveParams<'a> {
 }
 
 /// I/O-free coroutine moving a task (`tasks.move`).
-pub struct GtasksTaskMove {
-    send: GtasksSend<GtasksTask>,
-}
+///
+/// Sends the `tasks.move` request for the given task list and task id.
+pub async fn gtasks_task_move<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    tasklist_id: &str,
+    task_id: &str,
+    params: &GtasksTaskMoveParams<'_>,
+) -> Result<GtasksTask, GtasksSendError> {
+    debug!("prepare task move");
+    trace!("tasklist_id: {tasklist_id:?}");
+    trace!("task_id: {task_id:?}");
+    trace!("params: {params:?}");
 
-impl GtasksTaskMove {
-    /// Builds the `tasks.move` request for the given task list and task
-    /// id.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        tasklist_id: &str,
-        task_id: &str,
-        params: &GtasksTaskMoveParams,
-    ) -> Result<Self, GtasksSendError> {
-        debug!("prepare task move");
-        trace!("tasklist_id: {tasklist_id:?}");
-        trace!("task_id: {task_id:?}");
-        trace!("params: {params:?}");
+    let mut url = gtasks_api_url(&["lists", tasklist_id, "tasks", task_id, "move"])?;
+    append_query_pairs(&mut url, params);
 
-        let mut url = api_url(["lists", tasklist_id, "tasks", task_id, "move"])?;
-        append_query_pairs(&mut url, params);
+    let content_type = Some("application/json");
+    let request = gtasks_request_with(http_auth, "POST", url, content_type, Vec::new(), None)?;
 
-        let send = GtasksSend::post_empty(auth, url);
+    let out = gtasks_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("task moved");
+    trace!("out: {out:?}");
 
-impl GtasksCoroutine for GtasksTaskMove {
-    type Yield = GtasksYield;
-    type Return = Result<GtasksSendOutput<GtasksTask>, GtasksSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GtasksCoroutineState<Self::Yield, Self::Return> {
-        let out = gtasks_try!(&mut self.send, arg);
-        debug!("task moved");
-        trace!("out: {out:?}");
-        GtasksCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }
