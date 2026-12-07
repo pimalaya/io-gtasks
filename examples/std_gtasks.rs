@@ -1,3 +1,5 @@
+//! # Std client
+//!
 //! Std client: list the open tasks of the default task list.
 //!
 //! Lists the tasks of the default list still to be done, and prints each
@@ -14,7 +16,7 @@
 use std::env;
 
 use io_gtasks::v1::{
-    client::{GtasksClient, GtasksClientStd},
+    client::{GtasksClient, std::GtasksClientStd},
     rest::tasks::list::GtasksTaskListParams,
 };
 use secrecy::SecretString;

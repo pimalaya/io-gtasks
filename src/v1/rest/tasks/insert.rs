@@ -1,4 +1,4 @@
-//! Create a task (`tasks.insert`).
+//! # Create a task (`tasks.insert`)
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/insert>
 

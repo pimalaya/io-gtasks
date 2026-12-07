@@ -5,7 +5,7 @@ Google Tasks API client library for Rust
 This library is composed of 2 feature-gated layers:
 
 - Low-level **I/O-free** coroutines (`client` feature, enabled by default): no_std-compatible `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole Tasks API logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host
-- **Client** (`client` feature for the trait pair, `std` feature, enabled by default, for the blocking client): the `GtasksClient` and `GtasksClientAsync` trait pair, every method a default over one `run`, and `GtasksClientStd`, a blocking client keeping one connection per origin
+- **Client** (`client` feature for the trait pair, `connect` for the runtime-free client options, `std` feature, enabled by default, for the blocking client): the `GtasksClient` and `GtasksClientAsync` trait pair, every method a default over one `run`, and `GtasksClientStd`, a blocking client keeping one connection per origin
 
 ## Table of contents
 
@@ -27,7 +27,7 @@ This library is composed of 2 feature-gated layers:
 - **iCalendar** (`ical` feature): turn a task into a VTODO and a VTODO back into a task.
 - **I/O-free coroutines**: plain `async fn`s with no socket, no async runtime and no forced I/O model; a host answers their HTTP requests with io-http's layer or an HTTP stack of its own (requires `client` feature, enabled by default).
 - **Bearer-token authentication**: requests carry the `Authorization: Bearer` value you provide; minting and refreshing it stays under your control.
-- **Client**: a trait pair exposing one method per Tasks REST method over any transport, with no std (`client` feature), and a standard, blocking implementation on [pimalaya-stream](https://github.com/pimalaya/stream) (requires `std` feature). The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
+- **Client**: a trait pair exposing one method per Tasks REST method over any transport, with no std (`client` feature), and a standard, blocking implementation on [pimalaya-stream](https://github.com/pimalaya/stream) (requires `std` feature), its options needing no runtime (`connect` feature, implied by `std`). The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 > [!TIP]
 > I/O Google Tasks is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-gtasks/latest/features).

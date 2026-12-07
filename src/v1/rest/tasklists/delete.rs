@@ -1,4 +1,4 @@
-//! Delete a task list (`tasklists.delete`).
+//! # Delete a task list (`tasklists.delete`)
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasklists/delete>
 

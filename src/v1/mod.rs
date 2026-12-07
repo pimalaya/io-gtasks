@@ -1,4 +1,4 @@
-//! Google Tasks API v1.
+//! # Google Tasks API v1
 //!
 //! `rest` mirrors the REST resource tree (`tasklists`, `tasks`); the
 //! sibling modules hold the exchange, the tri-state of the writable

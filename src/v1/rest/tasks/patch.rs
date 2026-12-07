@@ -1,4 +1,4 @@
-//! Patch a task (`tasks.patch`).
+//! # Patch a task (`tasks.patch`)
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/patch>
 

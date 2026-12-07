@@ -1,4 +1,4 @@
-//! Create a task list (`tasklists.insert`).
+//! # Create a task list (`tasklists.insert`)
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasklists/insert>
 

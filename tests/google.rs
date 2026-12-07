@@ -1,3 +1,5 @@
+//! # Google Tasks live suite
+//!
 //! Live tests against the Google Tasks API.
 //!
 //! Google only accepts an OAuth2 Bearer token (no app passwords), and
@@ -53,7 +55,9 @@ use std::{
 };
 
 use io_gtasks::v1::{
-    client::{GtasksClient, GtasksClientError, GtasksClientStd, GtasksClientStdOptions},
+    client::{
+        GtasksClient, connect::GtasksClientOptions, error::GtasksClientError, std::GtasksClientStd,
+    },
     field::GtasksField,
     rest::{
         tasklists::GtasksTaskList,
@@ -482,7 +486,7 @@ fn connect(principal: Principal) -> GtasksClientStd {
     env_logger::try_init().ok();
 
     let http_auth = SecretString::from(format!("Bearer {}", token(principal)));
-    GtasksClientStd::new(http_auth, GtasksClientStdOptions::default())
+    GtasksClientStd::new(http_auth, GtasksClientOptions::default())
 }
 
 /// The bearer token the run authenticates with.

@@ -1,4 +1,4 @@
-//! Clear the completed tasks of a task list (`tasks.clear`).
+//! # Clear the completed tasks of a task list (`tasks.clear`)
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/clear>
 

@@ -1,9 +1,10 @@
+//! # Task lists
+//!
 //! Offline coverage of the task lists (`tasklists`): the six methods
 //! and the task list representation.
 
-mod common;
+mod scripted;
 
-use common::*;
 use io_gtasks::v1::{
     field::GtasksField,
     rest::tasklists::{
@@ -16,6 +17,8 @@ use io_gtasks::v1::{
         update::gtasks_tasklist_update,
     },
 };
+
+use crate::scripted::*;
 
 const TASKLIST: &str = r#"{"kind":"tasks#taskList","id":"list-1","etag":"\"tag-1\"","title":"Groceries","updated":"2026-11-06T07:51:57.869Z","selfLink":"https://www.googleapis.com/tasks/v1/users/@me/lists/list-1"}"#;
 

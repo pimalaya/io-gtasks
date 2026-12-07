@@ -1,3 +1,5 @@
+//! # Tasks (`tasks`)
+//!
 //! Tasks (`tasks`): list, get, insert, update, patch, delete, move,
 //! clear.
 //!

@@ -1,4 +1,4 @@
-//! List the task lists of the user (`tasklists.list`).
+//! # List the task lists of the user (`tasklists.list`)
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasklists/list>
 

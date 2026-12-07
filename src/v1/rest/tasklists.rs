@@ -1,4 +1,4 @@
-//! Task lists (`tasklists`): list, get, insert, update, patch, delete.
+//! # Task lists (`tasklists`): list, get, insert, update, patch, delete
 //!
 //! A task list is the container of tasks, addressed by its id, or by
 //! the alias `@default` for the authenticated user's default list. Its

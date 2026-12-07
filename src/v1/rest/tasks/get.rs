@@ -1,4 +1,4 @@
-//! Get a task (`tasks.get`).
+//! # Get a task (`tasks.get`)
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/get>
 

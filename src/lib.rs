@@ -35,10 +35,13 @@
 //!    [`GtasksClient`](v1::client::GtasksClient) and
 //!    [`GtasksClientAsync`](v1::client::GtasksClientAsync) trait pair,
 //!    every method a default over `run`, with no std; and, under the
-//!    `std` feature (implying `client`),
-//!    [`GtasksClientStd`](v1::client::GtasksClientStd), io-http's
+//!    `std` feature (implying `connect`, which implies `client`),
+//!    [`GtasksClientStd`](v1::client::std::GtasksClientStd), io-http's
 //!    blocking client over pimalaya-stream's `NetHost`. The crate picks
 //!    no TLS provider: the application enables one on pimalaya-stream.
+//!    Its options,
+//!    [`GtasksClientOptions`](v1::client::connect::GtasksClientOptions),
+//!    need no runtime: the `connect` feature gives them alone.
 //!
 //! The `ical` feature adds the iCalendar projection of a task onto a
 //! VTODO and back, in [`v1::rest::tasks::ical`].
@@ -198,6 +201,4 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(all(test, feature = "client"))]
-mod script;
 pub mod v1;

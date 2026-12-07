@@ -1,4 +1,4 @@
-//! Replace a task (`tasks.update`).
+//! # Replace a task (`tasks.update`)
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/update>
 

@@ -1,13 +1,16 @@
-//! Offline coverage of the client trait pair: its methods run over a
-//! scripted implementor answering each request inside io-http's real
-//! layer with canned HTTP responses, plus the error paths a real network
-//! can take, and the std client's redacting `Debug`.
+//! # Client surfaces
+//!
+//! The client trait pair: its methods run over a scripted implementor
+//! answering each request inside io-http's real layer with canned HTTP
+//! responses, or with canned replies of the scripted host, plus the error
+//! paths a real network can take, and the std client's redacting `Debug`.
 
-mod common;
+mod scripted;
 
-use std::{collections::VecDeque, future::Future, pin::pin};
+use core::{future::Future, mem, pin::pin};
 
-use common::*;
+use std::collections::VecDeque;
+
 use io_free::{
     buffer::{HostBuffers, ReadBuffers},
     io::Io,
@@ -15,18 +18,23 @@ use io_free::{
     pump::{Pump, PumpState},
 };
 use io_gtasks::v1::{
-    client::{GtasksClient, GtasksClientError},
+    client::{GtasksClient, GtasksClientAsync, error::GtasksClientError},
     field::GtasksField,
     rest::{
         tasklists::GtasksTaskList,
         tasks::{GtasksTask, r#move::GtasksTaskMoveParams},
     },
+    send::{GtasksSendError, gtasks_api_url, gtasks_request},
 };
 use io_http::{
-    coroutine::HttpSendError,
+    client::HttpClientError,
+    coroutine::{HttpOutput, HttpSendError},
     layer::{HttpLayer, http_layer},
+    rfc9112::send::Http11SendError,
 };
 use secrecy::SecretString;
+
+use crate::scripted::*;
 
 /// Client whose network replays canned HTTP responses: each read serves
 /// the next response whole, each run records the bytes it wrote as one
@@ -266,7 +274,7 @@ fn surfaces_a_stream_failure() {
 #[cfg(feature = "std")]
 #[test]
 fn keeps_the_token_out_of_its_debug_output() {
-    use io_gtasks::v1::client::GtasksClientStd;
+    use io_gtasks::v1::client::std::GtasksClientStd;
 
     let client = GtasksClientStd::new(auth(), Default::default());
     let debug = format!("{client:?}");
@@ -278,11 +286,11 @@ fn keeps_the_token_out_of_its_debug_output() {
 /// Client of the std tests: no proxy, so the environment cannot divert
 /// a loopback connection.
 #[cfg(feature = "std")]
-fn std_client() -> io_gtasks::v1::client::GtasksClientStd {
-    use io_gtasks::v1::client::{GtasksClientStd, GtasksClientStdOptions};
+fn std_client() -> io_gtasks::v1::client::std::GtasksClientStd {
+    use io_gtasks::v1::client::{connect::GtasksClientOptions, std::GtasksClientStd};
     use pimalaya_stream::proxy::Proxy;
 
-    let opts = GtasksClientStdOptions {
+    let opts = GtasksClientOptions {
         proxy: Proxy::None,
         ..Default::default()
     };
@@ -371,4 +379,234 @@ fn std_client_connect_failure_is_a_send_error() {
         matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
         "got: {err:?}"
     );
+}
+
+/// A client answering each request with the next canned reply, and
+/// keeping the request lines it was asked.
+struct Canned {
+    replies: Vec<HttpOutput<'static>>,
+    lines: Vec<String>,
+    http_auth: SecretString,
+}
+
+impl Canned {
+    fn new(replies: Vec<HttpOutput<'static>>) -> Self {
+        Self {
+            replies,
+            lines: Vec::new(),
+            http_auth: SecretString::from("Bearer fake-token"),
+        }
+    }
+}
+
+impl GtasksClient for Canned {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GtasksClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        GtasksClientError: From<E>,
+    {
+        let run = script(coroutine, mem::take(&mut self.replies));
+
+        for request in run.requests() {
+            let wire = request.to_http_11_vec().unwrap();
+            let wire = String::from_utf8(wire).unwrap();
+            self.lines.extend(wire.lines().next().map(str::to_owned));
+        }
+
+        Ok(run.output?)
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.http_auth
+    }
+}
+
+/// A method runs its coroutine over the implementor, with the
+/// credential of the client.
+#[test]
+fn a_method_runs_over_the_implementor() {
+    let mut client = Canned::new(vec![ok(br#"{"id":"task-1"}"#)]);
+    let task = client.task_get("list-1", "task-1").unwrap();
+
+    assert_eq!(task.id.as_deref(), Some("task-1"));
+    assert_eq!(
+        client.lines,
+        ["GET /tasks/v1/lists/list-1/tasks/task-1 HTTP/1.1"]
+    );
+}
+
+/// An async client whose transport is never reached.
+struct Detached {
+    http_auth: SecretString,
+}
+
+impl GtasksClientAsync for Detached {
+    async fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GtasksClientError>
+    where
+        F: Future<Output = Result<T, E>> + Send,
+        T: Send,
+        E: Send,
+        GtasksClientError: From<E>,
+    {
+        drop(coroutine);
+        let err = GtasksSendError::InvalidRequest("detached".into());
+        Err(GtasksClientError::Send(err))
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.http_auth
+    }
+}
+
+fn assert_send<T: Send>(_: T) {}
+
+/// The futures of the async twin move onto a spawned task.
+#[test]
+fn async_methods_are_send() {
+    let mut client = Detached {
+        http_auth: SecretString::from("Bearer fake-token"),
+    };
+
+    assert_send(client.tasklist_list(&Default::default()));
+    assert_send(client.task_list("@default", &Default::default()));
+    assert_send(client.task_patch("list-1", "task-1", &Default::default(), Some("\"e\"")));
+    assert_send(client.task_move("list-1", "task-1", &Default::default()));
+    assert_send(
+        client.raw::<serde_json::Value>(
+            gtasks_request(
+                &SecretString::from("Bearer t"),
+                "GET",
+                gtasks_api_url(&["users", "@me", "lists"]).unwrap(),
+            )
+            .unwrap(),
+        ),
+    );
+}
+
+/// The same network failure reads the same whatever the method, and a
+/// failure of the Tasks API's own reads as none.
+#[test]
+fn http_send_error_tells_the_network_from_a_refusal() {
+    let connect = fail(HttpSendError::Connect(NetError::TimedOut));
+    let mut client = Canned::new(vec![connect]);
+    let err = client.tasklist_list(&Default::default()).unwrap_err();
+    assert!(
+        matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
+        "{err:?}"
+    );
+
+    let lost = fail(HttpSendError::Net(NetError::Eof));
+    let mut client = Canned::new(vec![lost]);
+    let err = client.task_delete("list-1", "task-1", None).unwrap_err();
+    assert!(
+        matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
+        "{err:?}"
+    );
+
+    let cut = fail(HttpSendError::Send(Http11SendError::Eof));
+    let mut client = Canned::new(vec![cut]);
+    let err = client.task_clear("list-1").unwrap_err();
+    assert!(
+        matches!(err.http_send_error(), Some(HttpSendError::Send(_))),
+        "{err:?}"
+    );
+
+    let refused = fail(HttpSendError::UrlMissingHost);
+    let mut client = Canned::new(vec![refused]);
+    let err = client.tasklist_get("@default").unwrap_err();
+    assert!(err.http_send_error().is_none(), "{err:?}");
+
+    let mut client = Canned::new(vec![send(403, b"")]);
+    let err = client.task_get("list-1", "task-1").unwrap_err();
+    assert!(err.http_send_error().is_none(), "{err:?}");
+    assert!(
+        matches!(&err, GtasksClientError::Send(err) if err.status() == Some(403)),
+        "{err:?}"
+    );
+
+    let transport = HttpClientError::Send(HttpSendError::Net(NetError::Interrupted));
+    let err = GtasksClientError::Transport(Box::new(transport));
+    assert!(matches!(
+        err.http_send_error(),
+        Some(HttpSendError::Net(NetError::Interrupted))
+    ));
+}
+
+/// The passthrough sends the request as it is, its credential the one
+/// the caller put in it.
+#[test]
+fn raw_sends_the_request_as_it_is() {
+    let mut client = Canned::new(vec![ok(br#"{"items":[]}"#)]);
+    let url = gtasks_api_url(&["users", "@me", "lists"]).unwrap();
+    let request = gtasks_request(client.http_auth(), "GET", url).unwrap();
+    let lists: serde_json::Value = client.raw(request).unwrap();
+
+    assert_eq!(lists, serde_json::json!({ "items": [] }));
+    assert_eq!(client.lines, ["GET /tasks/v1/users/@me/lists HTTP/1.1"]);
+}
+
+/// The std client offers `http/1.1` through ALPN unless the options
+/// name protocols of their own, which replace it, and reads at 60 s
+/// by default.
+#[cfg(feature = "std")]
+#[test]
+fn std_client_offers_http11_unless_the_options_name_protocols() {
+    use core::time::Duration;
+
+    use io_gtasks::v1::client::{connect::GtasksClientOptions, std::GtasksClientStd};
+
+    let auth = SecretString::from("Bearer t");
+    let mut client = GtasksClientStd::new(auth.clone(), Default::default());
+    assert_eq!(client.http().layer().alpn, ["http/1.1"]);
+    assert_eq!(client.http().read_timeout, Some(Duration::from_secs(60)));
+
+    let mut opts = GtasksClientOptions::default();
+    opts.tls.rustls.alpn = vec!["h2".to_string()];
+    opts.read_timeout = None;
+    let mut client = GtasksClientStd::new(auth, opts);
+    assert_eq!(client.http().layer().alpn, ["h2"]);
+    assert_eq!(client.http().read_timeout, None);
+}
+
+/// Each message of an error's chain says its own level only: none
+/// repeats the message of a source below it, which a caller prints
+/// by walking `source()`.
+#[test]
+fn no_error_message_repeats_its_source() {
+    use core::error::Error;
+
+    let json = || serde_json::from_str::<u8>("x").unwrap_err();
+    let lost = || HttpSendError::Connect(NetError::Eof);
+    let url = || url::Url::parse("no scheme").unwrap_err();
+
+    #[allow(unused_mut)]
+    let mut errors: Vec<Box<dyn Error>> = vec![
+        Box::new(GtasksSendError::Send(lost())),
+        Box::new(GtasksSendError::SerializeRequest(json())),
+        Box::new(GtasksSendError::ParseResponse(json())),
+        Box::new(GtasksSendError::ParseUrl(url())),
+        Box::new(GtasksClientError::from(GtasksSendError::Send(lost()))),
+        Box::new(GtasksClientError::Transport(Box::new(
+            HttpClientError::Send(lost()),
+        ))),
+    ];
+
+    #[cfg(feature = "ical")]
+    {
+        let err = GtasksTask::from_ical(b"BEGIN:VTODO\r\n").unwrap_err();
+        errors.push(Box::new(err));
+    }
+
+    for err in errors {
+        let top = err.to_string();
+        let mut cur = err.source();
+
+        while let Some(source) = cur {
+            assert!(
+                !top.contains(&source.to_string()),
+                "{top:?} repeats {source}"
+            );
+            cur = source.source();
+        }
+    }
 }

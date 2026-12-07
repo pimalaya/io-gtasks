@@ -1,4 +1,4 @@
-//! Move a task (`tasks.move`).
+//! # Move a task (`tasks.move`)
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/move>
 
