@@ -3,13 +3,12 @@
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasklists/list>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_append};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::Serialize;
 
 use crate::v1::{
-    query::append_query_pairs,
     rest::tasklists::GtasksTaskLists,
     send::{GtasksSendError, gtasks_api_url, gtasks_request, gtasks_send},
 };
@@ -38,7 +37,7 @@ pub async fn gtasks_tasklist_list<V: Yields<HttpSend>>(
     trace!("params: {params:?}");
 
     let mut url = gtasks_api_url(&["users", "@me", "lists"])?;
-    append_query_pairs(&mut url, params);
+    http_query_append(&mut url, params)?;
 
     let request = gtasks_request(http_auth, "GET", url)?;
 

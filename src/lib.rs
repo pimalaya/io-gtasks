@@ -96,9 +96,10 @@
 //! [`v1::field::GtasksField`]s: unset fields stay out of the body, null
 //! ones are sent as an explicit `null`, which is how a patch clears a
 //! field rather than leaving it alone. List and move methods take
-//! borrowed `*Params` structs flattened into query pairs by
-//! [`v1::query::to_query_pairs`]; the insert method, carrying two
-//! scalar parameters, takes them positionally instead.
+//! borrowed `*Params` structs flattened into query pairs by io-http's
+//! `http_query_append`, a refused one failing the call; the insert
+//! method, carrying two scalar parameters, takes them positionally
+//! instead.
 //!
 //! ## Incremental sync
 //!
@@ -139,7 +140,7 @@
 //! use std::pin::pin;
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::ReadBufferNone,
 //!     io::Io,
 //!     pump::{Pump, PumpState},
 //! };
@@ -173,7 +174,8 @@
 //! };
 //! let io = Io::<Http>::new();
 //! let coroutine = pin!(gtasks_task_list(io, &auth, "@default", &params));
-//! let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBuffer::new(1, 1));
+//! let buffers = ReadBufferNone::default();
+//! let mut pump = Pump::<Http, _, _>::new(coroutine, buffers);
 //!
 //! let tasks = loop {
 //!     match pump.resume() {

@@ -5,7 +5,7 @@
 
 mod common;
 
-use core::time::Duration;
+use core::{error::Error, time::Duration};
 
 use common::*;
 use io_gtasks::v1::{
@@ -18,7 +18,10 @@ use io_gtasks::v1::{
         gtasks_send, parse_api_error,
     },
 };
+use io_http::rfc3986::query::{HttpQuerySerializeError, http_query_append};
 use secrecy::SecretString;
+use serde::Serialize;
+use url::Url;
 
 #[test]
 fn targets_the_versioned_api_base() {
@@ -434,4 +437,31 @@ fn refuses_a_method_that_is_not_a_token() {
         matches!(&ret, Err(GtasksSendError::InvalidRequest(reason)) if reason.contains("GE T")),
         "got: {ret:?}"
     );
+}
+
+/// No parameter struct of the crate holds a value the serializer
+/// refuses, so the refusal is provoked on the two lines every call
+/// taking parameters builds its URL with.
+#[test]
+fn refuses_a_parameter_the_query_cannot_carry() {
+    #[derive(Serialize)]
+    struct Params {
+        pair: (u32, u32),
+    }
+
+    fn list_url(params: &Params) -> Result<Url, GtasksSendError> {
+        let mut url = gtasks_api_url(&["users", "@me", "lists"])?;
+        http_query_append(&mut url, params)?;
+        Ok(url)
+    }
+
+    let err = list_url(&Params { pair: (1, 2) }).unwrap_err();
+    let cause = HttpQuerySerializeError::UnsupportedShape;
+
+    assert!(
+        matches!(&err, GtasksSendError::InvalidRequest(_)),
+        "got: {err:?}"
+    );
+    assert_eq!(err.to_string(), format!("Invalid Tasks request: {cause}"));
+    assert!(err.source().is_none());
 }

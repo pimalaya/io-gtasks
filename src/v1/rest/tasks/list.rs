@@ -3,13 +3,15 @@
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/list>
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{
+    coroutine::HttpSend,
+    rfc3986::query::{http_query_append, http_query_is_false},
+};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::Serialize;
 
 use crate::v1::{
-    query::{append_query_pairs, is_false},
     rest::tasks::GtasksTasks,
     send::{GtasksSendError, gtasks_api_url, gtasks_request, gtasks_send},
 };
@@ -42,18 +44,18 @@ pub struct GtasksTaskListParams<'a> {
     pub page_token: Option<&'a str>,
     /// Whether to include the tasks assigned to the user from another
     /// surface, such as a document or a chat space.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "http_query_is_false")]
     pub show_assigned: bool,
     /// Whether to include the completed tasks, true by default. The
     /// tasks completed in another client are hidden as well, so they
     /// also need `show_hidden`.
     pub show_completed: Option<bool>,
     /// Whether to include the deleted tasks.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "http_query_is_false")]
     pub show_deleted: bool,
     /// Whether to include the hidden tasks: the ones cleared from their
     /// list, and the ones completed in another client.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "http_query_is_false")]
     pub show_hidden: bool,
     /// The lower bound on the last modification time of the returned
     /// tasks, as an RFC 3339 timestamp.
@@ -74,7 +76,7 @@ pub async fn gtasks_task_list<V: Yields<HttpSend>>(
     trace!("params: {params:?}");
 
     let mut url = gtasks_api_url(&["lists", tasklist_id, "tasks"])?;
-    append_query_pairs(&mut url, params);
+    http_query_append(&mut url, params)?;
 
     let request = gtasks_request(http_auth, "GET", url)?;
 

@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["client", "std"]
-client = ["dep:io-free", "dep:io-http", "io-http/client", "dep:log", "dep:secrecy", "dep:serde_json", "dep:url"]
+client = ["dep:io-free", "dep:io-http", "io-http/client", "io-http/serde", "dep:log", "dep:secrecy", "dep:serde_json", "dep:url"]
 std = ["client", "io-http/std", "dep:pimalaya-stream", "pimalaya-stream/net"]
 ical = ["dep:ical-rs", "dep:jiff"]
 
@@ -36,11 +36,6 @@ required-features = ["client"]
 name = "google"
 path = "tests/google.rs"
 required-features = ["std"]
-
-[[test]]
-name = "query"
-path = "tests/query.rs"
-required-features = ["client"]
 
 [[test]]
 name = "send"

@@ -5,13 +5,12 @@
 use alloc::vec::Vec;
 
 use io_free::{io::Io, vocab::Yields};
-use io_http::coroutine::HttpSend;
+use io_http::{coroutine::HttpSend, rfc3986::query::http_query_append};
 use log::{debug, trace};
 use secrecy::SecretString;
 use serde::Serialize;
 
 use crate::v1::{
-    query::append_query_pairs,
     rest::tasks::GtasksTask,
     send::{GtasksSendError, gtasks_api_url, gtasks_request_with, gtasks_send},
 };
@@ -53,7 +52,7 @@ pub async fn gtasks_task_move<V: Yields<HttpSend>>(
     trace!("params: {params:?}");
 
     let mut url = gtasks_api_url(&["lists", tasklist_id, "tasks", task_id, "move"])?;
-    append_query_pairs(&mut url, params);
+    http_query_append(&mut url, params)?;
 
     let content_type = Some("application/json");
     let request = gtasks_request_with(http_auth, "POST", url, content_type, Vec::new(), None)?;
