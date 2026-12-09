@@ -48,6 +48,7 @@ use std::{
     borrow::Cow,
     env, fs,
     panic::{self, AssertUnwindSafe},
+    sync::Arc,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -79,6 +80,16 @@ io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
     time: io_free_hosts::time::std;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
 }
 
 /// The scope the live tests need: read and write on the task lists.
@@ -620,7 +631,7 @@ fn connect(principal: Principal) -> Live {
         write_timeout: Some(TIMEOUT),
         ..NetView::default()
     };
-    let mut app = App::new(Box::leak(Box::new(view)));
+    let mut app = App::new(&Config(Arc::new(view)));
 
     let token = token(&mut app, principal);
     let session = GtasksSession::new(SecretString::from(format!("Bearer {token}")));

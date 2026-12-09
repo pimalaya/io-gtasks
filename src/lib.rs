@@ -57,7 +57,7 @@
 //!     net: io_free_hosts::net::std;
 //! }
 //!
-//! let mut app = App::new(&net_view);
+//! let mut app = App::new(&config);
 //! let mut session = GtasksSession::new(SecretString::from("Bearer token"));
 //! let lists = app.gtasks_tasklist_list(&mut session, &Default::default())?;
 //! ```
