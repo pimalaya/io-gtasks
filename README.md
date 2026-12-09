@@ -2,10 +2,10 @@
 
 Google Tasks API client library for Rust
 
-This library is composed of 2 feature-gated layers:
+This library is composed of 2 layers, all no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines (`client` feature, enabled by default): no_std-compatible `async fn`s on [io-free](https://github.com/pimalaya/io-free) containing the whole Tasks API logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host
-- **Client** (`client` feature for the trait pair, `connect` for the runtime-free client options, `std` feature, enabled by default, for the blocking client): the `GtasksClient` and `GtasksClientAsync` trait pair, every method a default over one `run`, and `GtasksClientStd`, a blocking client keeping one connection per origin
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole Tasks API logic, each asking [io-http](https://github.com/pimalaya/io-http)'s `HttpSend` of its host, usable anywhere
+- High-level **commands**: `GtasksRun` and `GtasksRunAsync`, io-free's runners extended with one command per method, called on the application's `app!` catalogue with a `GtasksSession` lent from command to command; the sockets, TLS and proxy belong to its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one)
 
 ## Table of contents
 
@@ -27,7 +27,7 @@ This library is composed of 2 feature-gated layers:
 - **iCalendar** (`ical` feature): turn a task into a VTODO and a VTODO back into a task.
 - **I/O-free coroutines**: plain `async fn`s with no socket, no async runtime and no forced I/O model; a host answers their HTTP requests with io-http's layer or an HTTP stack of its own (requires `client` feature, enabled by default).
 - **Bearer-token authentication**: requests carry the `Authorization: Bearer` value you provide; minting and refreshing it stays under your control.
-- **Client**: a trait pair exposing one method per Tasks REST method over any transport, with no std (`client` feature), and a standard, blocking implementation on [pimalaya-stream](https://github.com/pimalaya/stream) (requires `std` feature), its options needing no runtime (`connect` feature, implied by `std`). The crate picks no TLS provider: enable one on pimalaya-stream (`rustls-ring`, `rustls-aws` or `native-tls`).
+- **Commands** (requires `client` feature): `GtasksRun` and `GtasksRunAsync`, every Tasks REST method as a command of the application's catalogue, the connections of a session kept alive from command to command. The crate ships no client and picks no TLS provider: the catalogue's net module connects.
 
 > [!TIP]
 > I/O Google Tasks is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate the client layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-gtasks/latest/features).
@@ -45,6 +45,26 @@ The crate targets version 1 of the [Google Tasks API](https://developers.google.
 [tasks]: https://developers.google.com/workspace/tasks/reference/rest/v1/tasks
 
 ## Usage
+
+An application declares its catalogue once with io-free's `app!`, then calls the commands of `GtasksRun` on it, lending each a `GtasksSession` that holds the credential and the connections kept from command to command:
+
+```rust,ignore
+use io_gtasks::v1::client::{GtasksRun, GtasksSession};
+use secrecy::SecretString;
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+}
+
+let mut app = App::new(&config);
+let mut session = GtasksSession::new(SecretString::from("Bearer token"));
+
+let lists = app.gtasks_tasklist_list(&mut session, &Default::default())?;
+let tasks = app.gtasks_task_list(&mut session, "@default", &Default::default())?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `GtasksRunAsync`, each a `Send` future. A request no command covers runs `gtasks_send` through `GtasksSession::run` inside `app.run`.
 
 See documentation at [docs.rs](https://docs.rs/io-gtasks/latest/io_gtasks).
 

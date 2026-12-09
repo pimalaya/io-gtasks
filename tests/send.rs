@@ -9,7 +9,7 @@ mod scripted;
 
 use core::{error::Error, time::Duration};
 
-use io_free::net::NetProfile;
+use io_free::net::connect::NetProfile;
 use io_gtasks::v1::{
     rest::{
         tasklists::get::gtasks_tasklist_get,

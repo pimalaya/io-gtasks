@@ -11,29 +11,27 @@
 //!
 //! # Example
 //!
-//! A raw call, as a passthrough command would send one:
+//! A raw call, for a request no command covers, run through the session
+//! of the commands on the application's catalogue:
 //!
-//! ```rust,no_run
-//! # #[cfg(feature = "std")]
-//! # fn main() {
+//! ```rust,ignore
+//! use io_free::run::Run;
 //! use io_gtasks::v1::{
-//!     client::{GtasksClient, IO, std::GtasksClientStd},
+//!     client::GtasksSession,
 //!     send::{gtasks_api_url, gtasks_request, gtasks_send},
 //! };
 //! use secrecy::SecretString;
 //! use serde_json::Value;
 //!
-//! let http_auth = SecretString::from("Bearer token");
-//! let opts = Default::default();
-//! let mut client = GtasksClientStd::new(http_auth.clone(), opts);
-//! let url = gtasks_api_url(&["users", "@me", "lists"]).unwrap();
-//! let request = gtasks_request(&http_auth, "GET", url).unwrap();
-//! let lists: Value = client.run(gtasks_send(IO, request)).unwrap();
+//! let mut session = GtasksSession::new(SecretString::from("Bearer token"));
+//! let url = gtasks_api_url(&["users", "@me", "lists"])?;
 //!
-//! println!("{lists}");
-//! # }
-//! # #[cfg(not(feature = "std"))]
-//! # fn main() {}
+//! let lists = app.run(|io| {
+//!     session.run(io, async move |http, auth| {
+//!         let request = gtasks_request(auth, "GET", url)?;
+//!         gtasks_send::<_, Value>(http, request).await
+//!     })
+//! })?;
 //! ```
 
 use core::{fmt, time::Duration};
@@ -46,7 +44,7 @@ use alloc::{
 
 use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send},
+    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send, http_send_error},
     rfc3986::{
         path::{HttpUrlBuildError, http_url_build},
         query::HttpQuerySerializeError,
@@ -94,6 +92,19 @@ impl GtasksSendError {
             Self::Api(err) => Some(err.as_ref()),
             _ => None,
         }
+    }
+
+    /// The HTTP exchange failure: the connection could not be opened
+    /// ([`HttpSendError::Connect`]), failed once the exchange started
+    /// ([`HttpSendError::Net`]), or the response could not be read
+    /// ([`HttpSendError::Send`]).
+    ///
+    /// `None` for every other variant, and for a request refused before
+    /// any byte of it was sent ([`HttpSendError::is_refused`]), which
+    /// fails the same way when sent again: io-http's
+    /// [`http_send_error`] over the source chain.
+    pub fn http_send_error(&self) -> Option<&HttpSendError> {
+        http_send_error(self)
     }
 
     /// Returns the HTTP status code when the error is an API error.
