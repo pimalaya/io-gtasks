@@ -382,13 +382,4 @@ fn rfc3339_utc(value: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::v1::rest::tasks::ical::rfc3339_utc;
-
-    #[test]
-    fn rfc3339_utc_refuses_a_floating_or_malformed_value() {
-        assert_eq!(rfc3339_utc("20261101T101500"), None);
-        assert_eq!(rfc3339_utc("20261101Z"), None);
-        assert_eq!(rfc3339_utc("2026-11-01T10:15:00Z"), None);
-    }
-}
+mod tests;

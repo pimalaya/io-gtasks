@@ -53,6 +53,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use io_free::app;
 use io_gtasks::v1::{
     client::{GtasksRun, GtasksSession},
     field::GtasksField,
@@ -76,7 +77,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use url::Url;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
     time: io_time_std;
@@ -269,6 +270,7 @@ fn tasks_flow(client: &mut Live) {
         |client| {
             tasklist_metadata(client, &list_id, &title);
             tasks_writes(client, &list_id, &other_id);
+            missing(client, &list_id, &other_id);
         },
         |client| {
             tasklist_delete(client, &list_id);
@@ -292,8 +294,35 @@ fn tasklist_create(client: &mut Live, title: &str) -> String {
     .expect("the inserted task list carries an id")
 }
 
+/// Deletes the other list as a step, then reads what is gone: the
+/// deleted list and a task id the list never held are refused, the list
+/// as not found, neither worth sending again.
+fn missing(client: &mut Live, list_id: &str, other_id: &str) {
+    retry("tasklist delete", || {
+        client
+            .app
+            .gtasks_tasklist_delete(&mut client.session, other_id)
+    });
+
+    let err = client
+        .app
+        .gtasks_tasklist_get(&mut client.session, other_id)
+        .expect_err("a deleted list should not be found");
+    assert!(err.is_not_found(), "{err:?}");
+    assert!(!err.is_retryable(), "{err:?}");
+
+    let err = client
+        .app
+        .gtasks_task_get(&mut client.session, list_id, "io-gtasks-missing")
+        .expect_err("a task id the list never held should be refused");
+    let status = err.status().expect("a refusal carries its status");
+    assert!((400..500).contains(&status), "{err:?}");
+    assert!(!err.is_retryable(), "{err:?}");
+}
 fn tasklist_delete(client: &mut Live, id: &str) {
-    if let Err(err) = client.app.gtasks_tasklist_delete(&mut client.session, id) {
+    if let Err(err) = client.app.gtasks_tasklist_delete(&mut client.session, id)
+        && !err.is_not_found()
+    {
         report_leftover("task list", id, &err);
     }
 }

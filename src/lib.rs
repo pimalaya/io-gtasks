@@ -50,10 +50,11 @@
 //! credential and the network profile), kept from command to command:
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_gtasks::v1::client::{GtasksRun, GtasksSession};
 //! use secrecy::SecretString;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //! }
 //!

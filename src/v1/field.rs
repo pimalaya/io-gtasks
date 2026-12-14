@@ -97,3 +97,51 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for GtasksField<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::String;
+
+    use serde::{Deserialize, Serialize};
+    use serde_json::{from_value, json, to_value};
+
+    use crate::v1::field::GtasksField;
+
+    #[derive(Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
+    struct Body {
+        #[serde(default, skip_serializing_if = "GtasksField::is_unset")]
+        notes: GtasksField<String>,
+        #[serde(default, skip_serializing_if = "GtasksField::is_unset")]
+        deleted: GtasksField<bool>,
+    }
+
+    #[test]
+    fn unset_fields_are_omitted() {
+        let body = to_value(Body::default()).unwrap();
+        assert_eq!(body, json!({}));
+    }
+
+    #[test]
+    fn null_fields_serialize_as_explicit_null() {
+        let body = Body {
+            notes: GtasksField::Null,
+            deleted: GtasksField::Null,
+        };
+
+        assert_eq!(
+            to_value(&body).unwrap(),
+            json!({ "notes": null, "deleted": null })
+        );
+    }
+
+    #[test]
+    fn deserialization_distinguishes_missing_from_null() {
+        let body: Body = from_value(json!({ "notes": null })).unwrap();
+        assert_eq!(body.notes, GtasksField::Null);
+        assert_eq!(body.deleted, GtasksField::Unset);
+
+        let body: Body = from_value(json!({ "deleted": false })).unwrap();
+        assert_eq!(body.notes, GtasksField::Unset);
+        assert_eq!(body.deleted, GtasksField::Set(false));
+    }
+}

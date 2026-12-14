@@ -1,15 +1,20 @@
-//! # iCalendar bridge
-//!
-//! The projection of a task onto a VTODO and back, through the public
-//! API.
+use core::error::Error;
 
-#![cfg(feature = "ical")]
-
-use io_gtasks::v1::{
-    field::GtasksField,
-    rest::tasks::{GtasksTask, GtasksTaskLink, GtasksTaskStatus, ical::GtasksTaskIcalError},
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec,
 };
+
 use serde_json::json;
+
+use crate::v1::{
+    field::GtasksField,
+    rest::tasks::{
+        GtasksTask, GtasksTaskLink, GtasksTaskStatus,
+        ical::{GtasksTaskIcalError, rfc3339_utc},
+    },
+};
 
 fn task() -> GtasksTask {
     GtasksTask {
@@ -247,4 +252,28 @@ fn from_ical_refuses_a_document_without_a_vtodo() {
 
     let err = GtasksTask::from_ical(b"BEGIN:VTODO\r\n").unwrap_err();
     assert!(matches!(err, GtasksTaskIcalError::Parse(_)));
+}
+
+#[test]
+fn rfc3339_utc_refuses_a_floating_or_malformed_value() {
+    assert_eq!(rfc3339_utc("20261101T101500"), None);
+    assert_eq!(rfc3339_utc("20261101Z"), None);
+    assert_eq!(rfc3339_utc("2026-11-01T10:15:00Z"), None);
+}
+
+/// The message of a refused document says its own level only, never
+/// the message of its source.
+#[test]
+fn no_error_message_repeats_its_source() {
+    let err = GtasksTask::from_ical(b"BEGIN:VTODO\r\n").unwrap_err();
+    let top = err.to_string();
+    let mut cur = err.source();
+
+    while let Some(source) = cur {
+        assert!(
+            !top.contains(&source.to_string()),
+            "{top:?} repeats {source}"
+        );
+        cur = source.source();
+    }
 }

@@ -28,7 +28,7 @@ cargo build                                          # std client (client + std)
 
 ## Tests
 
-The default suite is fully offline: every coroutine runs against a scripted host or inside io-http's real layer over a canned HTTP response, so no network access nor OAuth token is required.
+The default suite is fully offline: unit tests in src/, and the coroutines driven by hand in tests/ against canned HTTP responses, so no network access nor OAuth token is required.
 
 ```sh
 cargo test --all-features
@@ -38,16 +38,16 @@ The suites under tests/ mirror the source tree, one file per resource plus the c
 
 | Suite                   | What it covers                                                                                      |
 |-------------------------|------------------------------------------------------------------------------------------------------|
-| tests/common/mod.rs     | The scripted-coroutine harness: canned responses in, request bytes and terminal value out             |
+| tests/scripted/mod.rs   | The hand driver: canned responses in, the request asked and the terminal value out                    |
 | tests/send.rs           | The exchange: the authorized request, the path encoding, the etag guard, the error envelope, the redirect refusal, what is worth sending again, a refused query parameter |
 | tests/tasklists.rs      | Every task list method's request line, query, body and parsed response                                |
 | tests/tasks.rs          | Every task method's request line, query, body and parsed response, and the wire spelling of the enums |
-| tests/client.rs         | The client trait pair over a scripted implementor, its error paths and the std client's `Debug`      |
+| tests/client.rs         | `GtasksSession::run` driven by hand over io-net's vocabulary, the `Send` check, how a host failure reads |
 | tests/google.rs         | The live tests, ignored by default                                                                    |
 
-The VTODO projection is covered by the unit tests at the bottom of src/v1/rest/tasks/ical.rs.
+The VTODO projection, the tri-state fields, the error messages and the session's `Debug` are covered by unit tests in src/ (src/v1/rest/tasks/ical/tests.rs, src/v1/field.rs, src/v1/send.rs, src/v1/client.rs).
 
-A test asserts on the request as written on the wire, since the query keys are camelCase and a silent rename is exactly the kind of regression the offline suite exists to catch.
+A test asserts on the request as io-http's serialiser writes it, since the query keys are camelCase and a silent rename is exactly the kind of regression the offline suite exists to catch.
 
 tests/google.rs holds ignored end-to-end tests against the live Tasks API, needing either a `GTASKS_ACCESS_TOKEN` or a service account key. `account` only reads; `tasks` walks the whole surface on two throwaway task lists, and `ical` writes a task from a VTODO and patches it from an edited one; both delete their lists however the run ends. Each runs once as the service account and once as the Workspace user it acts for through domain-wide delegation:
 

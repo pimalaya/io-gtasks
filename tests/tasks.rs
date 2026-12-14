@@ -19,8 +19,6 @@ use io_gtasks::v1::{
         update::gtasks_task_update,
     },
 };
-use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::scripted::*;
 
@@ -304,19 +302,6 @@ fn moves_a_task_to_another_list() {
 }
 
 #[test]
-fn moves_a_task_first_at_the_top_level() {
-    let (request, _) = exchange(
-        gtasks_task_move(IO, &auth(), "list-1", "task-1", &Default::default()),
-        &json_response("200 OK", TASK),
-    );
-
-    assert_eq!(
-        request_line(&request),
-        "POST /tasks/v1/lists/list-1/tasks/task-1/move"
-    );
-}
-
-#[test]
 fn clears_the_completed_tasks_of_a_list() {
     let (request, ret) = exchange(
         gtasks_task_clear(IO, &auth(), "list-1"),
@@ -359,42 +344,4 @@ fn leaves_an_unknown_status_out_of_a_write() {
     );
 
     assert_eq!(request_body(&request), r#"{"title":"Buy milk"}"#);
-}
-
-#[derive(Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
-struct Body {
-    #[serde(default, skip_serializing_if = "GtasksField::is_unset")]
-    notes: GtasksField<String>,
-    #[serde(default, skip_serializing_if = "GtasksField::is_unset")]
-    deleted: GtasksField<bool>,
-}
-
-#[test]
-fn unset_fields_are_omitted() {
-    let body = serde_json::to_value(Body::default()).unwrap();
-    assert_eq!(body, json!({}));
-}
-
-#[test]
-fn null_fields_serialize_as_explicit_null() {
-    let body = Body {
-        notes: GtasksField::Null,
-        deleted: GtasksField::Null,
-    };
-
-    assert_eq!(
-        serde_json::to_value(&body).unwrap(),
-        json!({ "notes": null, "deleted": null })
-    );
-}
-
-#[test]
-fn deserialization_distinguishes_missing_from_null() {
-    let body: Body = serde_json::from_value(json!({ "notes": null })).unwrap();
-    assert_eq!(body.notes, GtasksField::Null);
-    assert_eq!(body.deleted, GtasksField::Unset);
-
-    let body: Body = serde_json::from_value(json!({ "deleted": false })).unwrap();
-    assert_eq!(body.notes, GtasksField::Unset);
-    assert_eq!(body.deleted, GtasksField::Set(false));
 }

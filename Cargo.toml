@@ -37,11 +37,6 @@ path = "tests/google.rs"
 required-features = ["client"]
 
 [[test]]
-name = "ical"
-path = "tests/ical.rs"
-required-features = ["ical"]
-
-[[test]]
 name = "send"
 path = "tests/send.rs"
 required-features = ["client"]

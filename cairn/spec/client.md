@@ -13,31 +13,31 @@ Behind the `client` feature, the `GtasksRun` and `GtasksRunAsync` commands run t
 
 #### Scenario: A command writes the credential
 - GIVEN a session holding `Bearer fake-token`
-- WHEN `gtasks_task_get(&mut session, "list-1", "task-1")` runs on a catalogue
-- THEN the request written is `GET /tasks/v1/lists/list-1/tasks/task-1` carrying `Authorization: Bearer fake-token`
+- WHEN `gtasks_task_get` of `list-1` and `task-1` is driven by hand, its request answered in process
+- THEN the request asked is `GET /tasks/v1/lists/list-1/tasks/task-1` carrying `Authorization: Bearer fake-token`
 
 #### Scenario: An argument refused
 - GIVEN the task list id `..`
-- WHEN `gtasks_tasklist_get` runs on a catalogue
-- THEN it fails with `InvalidRequest` and the net module opens nothing
+- WHEN `gtasks_tasklist_get` is driven by hand
+- THEN it completes at its first resume with `InvalidRequest`, having asked nothing
 
 #### Scenario: A connection lost under a command
-- GIVEN a net module failing every read with `Eof`
-- WHEN `gtasks_tasklist_get` runs
+- GIVEN a host answering the first `HttpSend` with `HttpSendError::Net(Eof)`
+- WHEN `gtasks_task_delete` is driven by hand
 - THEN it fails with `Send(Net(Eof))` and `http_send_error` gives `Net(Eof)`
 
 ### Requirement: A session is lent from command to command
 `GtasksSession` SHALL hold, as pub fields, io-http's `HttpLayer` (`layer`), the `Authorization` header value as a `SecretString` (`http_auth`) and a `NetProfile` (`profile`); `GtasksSession::new(http_auth)` SHALL take the default profile and open nothing. `GtasksSession::run(io, f)` SHALL run the coroutine over `Http` that `f` builds from an `Io` and the credential, answering each of its requests with the layer over the network requests of `io`, the request's profile set to the session's first. The layer SHALL keep one connection per origin from command to command, reopening one the server closed or a dropped command left out of step, so that the session holds no lost flag of its own, and SHALL offer `http/1.1` through ALPN by default. Its `Debug` SHALL show no credential.
 
 #### Scenario: Commands share one connection
-- GIVEN a session whose layer does not probe, and a server keeping the connection alive
-- WHEN the six task list commands run one after the other on one catalogue
-- THEN the net module opens one connection
+- GIVEN a session, whose io-http layer keeps one connection per origin (io-http tests/layer.rs `reuse_probe_asks_a_zero_timeout`)
+- WHEN two commands run on it
+- THEN the second reuses the connection of the first
 
 #### Scenario: The session's profile
 - GIVEN a session whose profile is `NetProfile(3)`
-- WHEN a command runs
-- THEN its connection is asked with `NetProfile(3)`
+- WHEN `GtasksSession::run` runs a coroutine, driven by hand over io-net's vocabulary
+- THEN its first request is a `NetConnect` carrying `NetProfile(3)`
 
 ### Requirement: A host never follows a redirect
 A host answering the requests of `Http` SHALL hand a 3xx response back unchanged and SHALL NOT follow it itself: every request carries the `Authorization` of `http_auth`, which following would send to an origin the coroutine never chose. A coroutine for which a redirect belongs to the protocol asks io-http's `HttpRedirectDecide` first; no Tasks coroutine does. The docs of `GtasksRun` and `GtasksRunAsync` SHALL say so, with the read deadline the catalogue's net module owes the coroutines, which read with none of their own.

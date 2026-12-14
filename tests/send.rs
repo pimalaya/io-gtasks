@@ -7,7 +7,7 @@
 
 mod scripted;
 
-use core::{error::Error, time::Duration};
+use core::time::Duration;
 
 use io_gtasks::v1::{
     rest::{
@@ -21,15 +21,12 @@ use io_gtasks::v1::{
 };
 use io_http::{
     coroutine::{HttpSendError, HttpYield},
-    rfc3986::query::{HttpQuerySerializeError, http_query_append},
     rfc9110::request::HttpRequest,
     rfc9112::send::Http11SendError,
 };
 use io_net::connect::NetProfile;
 use secrecy::SecretString;
-use serde::Serialize;
 use serde_json::Value;
-use url::Url;
 
 use crate::scripted::*;
 
@@ -140,41 +137,6 @@ fn falls_back_to_the_raw_error_body() {
 }
 
 #[test]
-fn refuses_to_follow_a_redirect() {
-    let response = http_response(
-        "302 Found",
-        &[("Location", "https://elsewhere.example.org/")],
-        "",
-    );
-    let (request, ret) = exchange(gtasks_tasklist_get(IO, &auth(), "@default"), &response);
-    let Err(err) = ret else {
-        panic!("expected a redirect refusal");
-    };
-
-    assert!(
-        matches!(&err, GtasksSendError::UnexpectedRedirect(url) if url.as_str() == "https://elsewhere.example.org/"),
-        "got: {err}"
-    );
-    assert_eq!(err.status(), None);
-    assert_eq!(request.matches("GET ").count(), 1, "got: {request}");
-}
-
-#[test]
-fn surfaces_a_broken_http_reply() {
-    let (_, ret) = exchange(
-        gtasks_tasklist_get(IO, &auth(), "@default"),
-        b"definitely not HTTP\r\n\r\n",
-    );
-    let Err(err) = ret else {
-        panic!("expected a transport error");
-    };
-
-    assert!(matches!(err, GtasksSendError::Send(_)), "got: {err}");
-    assert_eq!(err.status(), None);
-    assert!(!err.is_retryable());
-}
-
-#[test]
 fn reports_an_unparsable_success_body() {
     let response = json_response("200 OK", "{not json");
     let (_, ret) = exchange(gtasks_tasklist_get(IO, &auth(), "@default"), &response);
@@ -186,25 +148,6 @@ fn reports_an_unparsable_success_body() {
         matches!(err, GtasksSendError::ParseResponse(_)),
         "got: {err}"
     );
-}
-
-#[test]
-fn flags_the_transient_statuses_as_retryable() {
-    let error = |status, body: &[u8]| {
-        let mut err = GtasksApiError::parse(status, body);
-        err.method = String::from("GET");
-        GtasksSendError::Api(Box::new(err))
-    };
-
-    for status in [429, 500, 502, 503, 504] {
-        let err = error(status, b"busy");
-        assert!(err.is_retryable(), "{status} should be retryable");
-    }
-
-    for status in [400, 401, 403, 404, 409, 412] {
-        let err = error(status, b"nope");
-        assert!(!err.is_retryable(), "{status} should not be retryable");
-    }
 }
 
 /// A 5xx may follow a write that landed: only a safe method is worth
@@ -308,22 +251,6 @@ fn refuses_an_entity_tag_holding_a_control_character() {
 }
 
 #[test]
-fn refuses_a_token_holding_a_line_break() {
-    let auth = SecretString::from("Bearer fake-token\r\nX-Injected: 1");
-    let out = refused(gtasks_tasklist_get(IO, &auth, "@default"));
-
-    let Some(Err(err)) = out else {
-        panic!("expected a refusal before any request, got {out:?}");
-    };
-
-    assert!(
-        matches!(err, GtasksSendError::InvalidRequest(_)),
-        "got: {err:?}"
-    );
-    assert!(!err.to_string().contains("X-Injected"), "got: {err}");
-}
-
-#[test]
 fn flags_a_rate_limit_reason_as_retryable() {
     let err = api_error(
         "403 Forbidden",
@@ -338,37 +265,6 @@ fn flags_a_rate_limit_reason_as_retryable() {
     assert!(api.has_reason("rateLimitExceeded"));
     assert!(err.is_rate_limited());
     assert!(err.is_retryable());
-}
-
-/// Waiting does not lift the daily quota.
-#[test]
-fn tells_a_rate_limit_from_another_refusal() {
-    let error = |code: u16, reason: &str, status: &str| {
-        GtasksApiError::parse(
-            code,
-            format!(
-                r#"{{"error":{{"code":{code},"message":"no","errors":[{{"reason":"{reason}"}}],"status":"{status}"}}}}"#
-            )
-            .as_bytes(),
-        )
-    };
-
-    assert!(error(403, "userRateLimitExceeded", "PERMISSION_DENIED").is_rate_limited());
-    assert!(error(403, "quotaExceeded", "PERMISSION_DENIED").is_rate_limited());
-    assert!(error(400, "badRequest", "RESOURCE_EXHAUSTED").is_rate_limited());
-    assert!(error(429, "badRequest", "UNKNOWN").is_rate_limited());
-
-    let daily = error(403, "dailyLimitExceeded", "PERMISSION_DENIED");
-    assert!(daily.has_reason("dailyLimitExceeded"));
-    assert!(!daily.is_rate_limited());
-    assert!(!daily.is_retryable());
-
-    let denied = error(403, "insufficientPermissions", "PERMISSION_DENIED");
-    assert!(!denied.is_rate_limited());
-
-    let missing = error(404, "notFound", "NOT_FOUND");
-    assert!(missing.is_not_found());
-    assert!(!missing.is_retryable());
 }
 
 #[test]
@@ -431,49 +327,6 @@ fn api_error(status: &str, headers: &[(&str, &str)], body: &str) -> GtasksSendEr
         Err(err) => err,
         Ok(_) => panic!("expected an API error"),
     }
-}
-
-/// A method that is not a token is refused by the layer's serialiser
-/// before any byte is written, and reads as an invalid request naming
-/// the method.
-#[test]
-fn refuses_a_method_that_is_not_a_token() {
-    let url = gtasks_api_url(&["users", "@me", "lists"]).unwrap();
-    let request = gtasks_request(&auth(), "GE T", url).unwrap();
-    let (written, ret) = exchange(gtasks_send::<_, serde_json::Value>(IO, request), b"");
-
-    assert!(written.is_empty(), "got: {written}");
-    assert!(
-        matches!(&ret, Err(GtasksSendError::InvalidRequest(reason)) if reason.contains("GE T")),
-        "got: {ret:?}"
-    );
-}
-
-/// No parameter struct of the crate holds a value the serializer
-/// refuses, so the refusal is provoked on the two lines every call
-/// taking parameters builds its URL with.
-#[test]
-fn refuses_a_parameter_the_query_cannot_carry() {
-    #[derive(Serialize)]
-    struct Params {
-        pair: (u32, u32),
-    }
-
-    fn list_url(params: &Params) -> Result<Url, GtasksSendError> {
-        let mut url = gtasks_api_url(&["users", "@me", "lists"])?;
-        http_query_append(&mut url, params)?;
-        Ok(url)
-    }
-
-    let err = list_url(&Params { pair: (1, 2) }).unwrap_err();
-    let cause = HttpQuerySerializeError::UnsupportedShape;
-
-    assert!(
-        matches!(&err, GtasksSendError::InvalidRequest(_)),
-        "got: {err:?}"
-    );
-    assert_eq!(err.to_string(), format!("Invalid Tasks request: {cause}"));
-    assert!(err.source().is_none());
 }
 
 fn get(path: &[&str]) -> HttpRequest {
@@ -570,23 +423,6 @@ fn host_failure_returns_send_error() {
         run.output.unwrap_err(),
         GtasksSendError::Send(HttpSendError::Send(Http11SendError::Eof))
     ));
-}
-
-/// The token is checked where the request is built, before anything
-/// is asked, and the error never quotes it.
-#[test]
-fn token_holding_a_control_character_is_refused() {
-    for token in ["Bearer fake\r\nX-Injected: 1", "Bearer fake\n", "Bearer \0"] {
-        let auth = SecretString::from(token);
-        let url = gtasks_api_url(&["users", "@me", "lists"]).unwrap();
-        let err = gtasks_request(&auth, "GET", url).unwrap_err();
-
-        assert!(
-            matches!(&err, GtasksSendError::InvalidRequest(_)),
-            "{err:?}"
-        );
-        assert!(!err.to_string().contains("fake"), "{err}");
-    }
 }
 
 /// A method that is not a token is refused by the host's serialiser

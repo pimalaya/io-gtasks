@@ -9,10 +9,11 @@
 //! `app!`, a net module among its modules, and calls the commands on it.
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_gtasks::v1::client::{GtasksRun, GtasksSession};
 //! use secrecy::SecretString;
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //! }
 //!
@@ -27,6 +28,7 @@ use io_free::{
     buffer::ReadBufferNone,
     io::Io,
     pump::{Pump, PumpState},
+    run_traits,
 };
 use io_http::{coroutine::Http, layer::HttpLayer};
 use io_net::{NetIo, connect::NetProfile};
@@ -136,7 +138,7 @@ impl GtasksSession {
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The Google Tasks commands, run blocking on a catalogue.
     ///
     /// Each command runs one coroutine through [`GtasksSession::run`].
@@ -342,5 +344,24 @@ io_free::run_traits! {
         session.run(io, async move |http, auth| {
             gtasks_task_clear(http, auth, tasklist_id).await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use secrecy::SecretString;
+
+    use crate::v1::client::GtasksSession;
+
+    /// The `Debug` of a session shows no credential.
+    #[test]
+    fn session_debug_hides_its_credential() {
+        let session = GtasksSession::new(SecretString::from("Bearer fake-token"));
+        let debug = format!("{session:?}");
+
+        assert!(debug.contains("GtasksSession"), "got: {debug}");
+        assert!(!debug.contains("fake-token"), "got: {debug}");
     }
 }

@@ -595,3 +595,152 @@ fn gtasks_authorization(http_auth: &SecretString) -> Result<String, GtasksSendEr
 
     Ok(authorization)
 }
+
+#[cfg(test)]
+mod tests {
+    use core::error::Error;
+
+    use alloc::{
+        boxed::Box,
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
+
+    use io_http::{
+        coroutine::HttpSendError,
+        rfc3986::query::{HttpQuerySerializeError, http_query_append},
+    };
+    use io_net::NetError;
+    use secrecy::SecretString;
+    use serde::Serialize;
+    use serde_json::from_str;
+    use url::Url;
+
+    use crate::v1::send::{GtasksApiError, GtasksSendError, gtasks_api_url, gtasks_request};
+
+    #[test]
+    fn flags_the_transient_statuses_as_retryable() {
+        let error = |status, body: &[u8]| {
+            let mut err = GtasksApiError::parse(status, body);
+            err.method = String::from("GET");
+            GtasksSendError::Api(Box::new(err))
+        };
+
+        for status in [429, 500, 502, 503, 504] {
+            let err = error(status, b"busy");
+            assert!(err.is_retryable(), "{status} should be retryable");
+        }
+
+        for status in [400, 401, 403, 404, 409, 412] {
+            let err = error(status, b"nope");
+            assert!(!err.is_retryable(), "{status} should not be retryable");
+        }
+    }
+
+    /// Waiting does not lift the daily quota.
+    #[test]
+    fn tells_a_rate_limit_from_another_refusal() {
+        let error = |code: u16, reason: &str, status: &str| {
+            GtasksApiError::parse(
+                code,
+                format!(
+                    r#"{{"error":{{"code":{code},"message":"no","errors":[{{"reason":"{reason}"}}],"status":"{status}"}}}}"#
+                )
+                .as_bytes(),
+            )
+        };
+
+        assert!(error(403, "userRateLimitExceeded", "PERMISSION_DENIED").is_rate_limited());
+        assert!(error(403, "quotaExceeded", "PERMISSION_DENIED").is_rate_limited());
+        assert!(error(400, "badRequest", "RESOURCE_EXHAUSTED").is_rate_limited());
+        assert!(error(429, "badRequest", "UNKNOWN").is_rate_limited());
+
+        let daily = error(403, "dailyLimitExceeded", "PERMISSION_DENIED");
+        assert!(daily.has_reason("dailyLimitExceeded"));
+        assert!(!daily.is_rate_limited());
+        assert!(!daily.is_retryable());
+
+        let denied = error(403, "insufficientPermissions", "PERMISSION_DENIED");
+        assert!(!denied.is_rate_limited());
+
+        let missing = error(404, "notFound", "NOT_FOUND");
+        assert!(missing.is_not_found());
+        assert!(!missing.is_retryable());
+    }
+
+    /// No parameter struct of the crate holds a value the serializer
+    /// refuses, so the refusal is provoked on the two lines every call
+    /// taking parameters builds its URL with.
+    #[test]
+    fn refuses_a_parameter_the_query_cannot_carry() {
+        #[derive(Serialize)]
+        struct Params {
+            pair: (u32, u32),
+        }
+
+        fn list_url(params: &Params) -> Result<Url, GtasksSendError> {
+            let mut url = gtasks_api_url(&["users", "@me", "lists"])?;
+            http_query_append(&mut url, params)?;
+            Ok(url)
+        }
+
+        let err = list_url(&Params { pair: (1, 2) }).unwrap_err();
+        let cause = HttpQuerySerializeError::UnsupportedShape;
+
+        assert!(
+            matches!(&err, GtasksSendError::InvalidRequest(_)),
+            "got: {err:?}"
+        );
+        assert_eq!(err.to_string(), format!("Invalid Tasks request: {cause}"));
+        assert!(err.source().is_none());
+    }
+
+    /// The token is checked where the request is built, before anything
+    /// is asked, and the error never quotes it.
+    #[test]
+    fn token_holding_a_control_character_is_refused() {
+        for token in ["Bearer fake\r\nX-Injected: 1", "Bearer fake\n", "Bearer \0"] {
+            let auth = SecretString::from(token);
+            let url = gtasks_api_url(&["users", "@me", "lists"]).unwrap();
+            let err = gtasks_request(&auth, "GET", url).unwrap_err();
+
+            assert!(
+                matches!(&err, GtasksSendError::InvalidRequest(_)),
+                "{err:?}"
+            );
+            assert!(!err.to_string().contains("fake"), "{err}");
+        }
+    }
+
+    /// Each message of an error's chain says its own level only: none
+    /// repeats the message of a source below it, which a caller prints
+    /// by walking `source()`.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let json = || from_str::<u8>("x").unwrap_err();
+        let lost = || HttpSendError::Connect(NetError::Eof);
+        let url = || Url::parse("no scheme").unwrap_err();
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(GtasksSendError::Send(lost())),
+            Box::new(GtasksSendError::SerializeRequest(json())),
+            Box::new(GtasksSendError::ParseResponse(json())),
+            Box::new(GtasksSendError::ParseUrl(url())),
+        ];
+
+        for err in errors {
+            let top = err.to_string();
+            let mut cur = err.source();
+
+            while let Some(source) = cur {
+                assert!(
+                    !top.contains(&source.to_string()),
+                    "{top:?} repeats {source}"
+                );
+                cur = source.source();
+            }
+        }
+    }
+}

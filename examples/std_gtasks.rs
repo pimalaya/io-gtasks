@@ -16,6 +16,7 @@
 
 use std::{env, sync::Arc};
 
+use io_free::app;
 use io_gtasks::v1::{
     client::{GtasksRun, GtasksSession},
     rest::tasks::list::GtasksTaskListParams,
@@ -23,7 +24,7 @@ use io_gtasks::v1::{
 use io_net_std::view::NetView;
 use secrecy::SecretString;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
 }
