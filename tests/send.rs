@@ -9,7 +9,6 @@ mod scripted;
 
 use core::{error::Error, time::Duration};
 
-use io_free::net::connect::NetProfile;
 use io_gtasks::v1::{
     rest::{
         tasklists::get::gtasks_tasklist_get,
@@ -26,6 +25,7 @@ use io_http::{
     rfc9110::request::HttpRequest,
     rfc9112::send::Http11SendError,
 };
+use io_net::connect::NetProfile;
 use secrecy::SecretString;
 use serde::Serialize;
 use serde_json::Value;

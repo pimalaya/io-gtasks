@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Raised the minimum supported Rust version from 1.89 to 1.92, the family's single MSRV, the threshold io-imap's and io-smtp's async clients need.
 - **BREAKING**: Removed the `v1::query` module (`append_query_pairs`, `to_query_pairs`, `is_false`, `GtasksQueryError`): the parameter structs serialize through io-http's `rfc3986::query` (`http_query_append`, `http_query_serialize`, `http_query_is_false`, `HttpQuerySerializeError`), which `client` turns on with io-http's `serde` feature. No URL changed.
 - Changed `gtasks_tasklist_list`, `gtasks_task_list` and `gtasks_task_move` to fail with `GtasksSendError::InvalidRequest` on parameters the query serializer refuses, where the request went out with no query. No parameter struct of the crate holds such a value today.
+- **BREAKING**: Moved onto io-net, io-free holding no request since its split of 2026-12-13: `GtasksRun` and `GtasksRunAsync` are implemented for every runner whose vocabulary is `io_net::NetIo` in place of `io_free::net::NetIo`, `GtasksSession::profile` is an `io_net::connect::NetProfile` in place of `io_free::net::connect::NetProfile`, and the network errors `GtasksSendError::Send` carries through io-http's `HttpSendError` are `io_net::NetError`. A catalogue names io-net-std's net module (`net: io_net_std;`) in place of io-free-hosts' `net::std`. The `client` feature pulls io-net beside io-free.
 
 ### Added
 

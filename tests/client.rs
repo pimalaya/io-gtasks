@@ -13,10 +13,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 
-use io_free::{
-    net::{NetError, connect::NetProfile},
-    run::Run,
-};
+use io_free::run::Run;
 use io_gtasks::v1::{
     client::{GtasksRun, GtasksRunAsync, GtasksSession},
     field::GtasksField,
@@ -30,6 +27,7 @@ use io_gtasks::v1::{
     send::{GtasksSendError, gtasks_api_url, gtasks_request, gtasks_send},
 };
 use io_http::{coroutine::HttpSendError, rfc9112::send::Http11SendError};
+use io_net::{NetError, connect::NetProfile};
 
 use crate::scripted::*;
 
