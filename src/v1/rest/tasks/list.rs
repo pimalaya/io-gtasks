@@ -1,19 +1,19 @@
-//! List the tasks of a task list (`tasks.list`).
+//! # List the tasks of a task list (`tasks.list`)
 //!
 //! <https://developers.google.com/workspace/tasks/reference/rest/v1/tasks/list>
 
-use io_http::rfc6750::bearer::HttpAuthBearer;
+use io_free::{io::Io, vocab::Yields};
+use io_http::{
+    coroutine::HttpSend,
+    rfc3986::query::{http_query_append, http_query_is_false},
+};
 use log::{debug, trace};
+use secrecy::SecretString;
 use serde::Serialize;
 
-use crate::{
-    coroutine::*,
-    gtasks_try,
-    v1::{
-        query::{append_query_pairs, is_false},
-        rest::tasks::GtasksTasks,
-        send::{GtasksSend, GtasksSendError, GtasksSendOutput, api_url},
-    },
+use crate::v1::{
+    rest::tasks::GtasksTasks,
+    send::{GtasksSendError, gtasks_api_url, gtasks_request, gtasks_send},
 };
 
 /// Query parameters for listing tasks (`tasks.list`).
@@ -24,7 +24,7 @@ use crate::{
 /// too.
 #[derive(Debug, Clone, Default, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct GtasksTasksListParams<'a> {
+pub struct GtasksTaskListParams<'a> {
     /// The upper bound on the completion time of the returned tasks, as
     /// an RFC 3339 timestamp.
     pub completed_max: Option<&'a str>,
@@ -44,18 +44,18 @@ pub struct GtasksTasksListParams<'a> {
     pub page_token: Option<&'a str>,
     /// Whether to include the tasks assigned to the user from another
     /// surface, such as a document or a chat space.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "http_query_is_false")]
     pub show_assigned: bool,
     /// Whether to include the completed tasks, true by default. The
     /// tasks completed in another client are hidden as well, so they
     /// also need `show_hidden`.
     pub show_completed: Option<bool>,
     /// Whether to include the deleted tasks.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "http_query_is_false")]
     pub show_deleted: bool,
     /// Whether to include the hidden tasks: the ones cleared from their
     /// list, and the ones completed in another client.
-    #[serde(skip_serializing_if = "is_false")]
+    #[serde(skip_serializing_if = "http_query_is_false")]
     pub show_hidden: bool,
     /// The lower bound on the last modification time of the returned
     /// tasks, as an RFC 3339 timestamp.
@@ -63,38 +63,27 @@ pub struct GtasksTasksListParams<'a> {
 }
 
 /// I/O-free coroutine listing the tasks of a task list (`tasks.list`).
-pub struct GtasksTasksList {
-    send: GtasksSend<GtasksTasks>,
-}
+///
+/// Sends the `tasks.list` request from the given query parameters.
+pub async fn gtasks_task_list<V: Yields<HttpSend>>(
+    io: Io<V>,
+    http_auth: &SecretString,
+    tasklist_id: &str,
+    params: &GtasksTaskListParams<'_>,
+) -> Result<GtasksTasks, GtasksSendError> {
+    debug!("prepare tasks listing");
+    trace!("tasklist_id: {tasklist_id:?}");
+    trace!("params: {params:?}");
 
-impl GtasksTasksList {
-    /// Builds the `tasks.list` request from the given query parameters.
-    pub fn new(
-        auth: &HttpAuthBearer,
-        tasklist_id: &str,
-        params: &GtasksTasksListParams,
-    ) -> Result<Self, GtasksSendError> {
-        debug!("prepare tasks listing");
-        trace!("tasklist_id: {tasklist_id:?}");
-        trace!("params: {params:?}");
+    let mut url = gtasks_api_url(&["lists", tasklist_id, "tasks"])?;
+    http_query_append(&mut url, params)?;
 
-        let mut url = api_url(["lists", tasklist_id, "tasks"])?;
-        append_query_pairs(&mut url, params);
+    let request = gtasks_request(http_auth, "GET", url)?;
 
-        let send = GtasksSend::get(auth, url);
+    let out = gtasks_send(io, request).await?;
 
-        Ok(Self { send })
-    }
-}
+    debug!("tasks listed");
+    trace!("out: {out:?}");
 
-impl GtasksCoroutine for GtasksTasksList {
-    type Yield = GtasksYield;
-    type Return = Result<GtasksSendOutput<GtasksTasks>, GtasksSendError>;
-
-    fn resume(&mut self, arg: Option<&[u8]>) -> GtasksCoroutineState<Self::Yield, Self::Return> {
-        let out = gtasks_try!(&mut self.send, arg);
-        debug!("tasks listed");
-        trace!("out: {out:?}");
-        GtasksCoroutineState::Complete(Ok(out))
-    }
+    Ok(out)
 }

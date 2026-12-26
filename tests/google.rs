@@ -1,3 +1,5 @@
+//! # Google Tasks live suite
+//!
 //! Live tests against the Google Tasks API.
 //!
 //! Google only accepts an OAuth2 Bearer token (no app passwords), and
@@ -40,43 +42,56 @@
 //! feature, [`ical`] writes a task from a VTODO and patches it from an
 //! edited one.
 
-#![cfg(any(
-    feature = "rustls-ring",
-    feature = "rustls-aws",
-    feature = "native-tls"
-))]
-
 use core::fmt::Debug;
 
 use std::{
     borrow::Cow,
     env, fs,
     panic::{self, AssertUnwindSafe},
+    sync::Arc,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use io_free::app;
 use io_gtasks::v1::{
-    client::{GtasksClientStd, GtasksClientStdConnectOptions, GtasksClientStdError},
+    client::{GtasksRun, GtasksSession},
     field::GtasksField,
     rest::{
         tasklists::GtasksTaskList,
         tasks::{
-            GtasksTask, GtasksTaskStatus, list::GtasksTasksListParams, r#move::GtasksTaskMoveParams,
+            GtasksTask, GtasksTaskStatus, list::GtasksTaskListParams, r#move::GtasksTaskMoveParams,
         },
     },
+    send::GtasksSendError,
 };
+use io_net_std::view::NetView;
 use io_oauth::{
-    client::Oauth20ClientStd,
+    client::{Oauth20Run, Oauth20Session},
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
-use pimalaya_stream::tls::Tls;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use url::Url;
+
+app! {
+    net: io_net_std;
+    env: io_env_std;
+    time: io_time_std;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
 
 /// The scope the live tests need: read and write on the task lists.
 const TASKS_SCOPE: &str = "https://www.googleapis.com/auth/tasks";
@@ -84,6 +99,17 @@ const TASKS_SCOPE: &str = "https://www.googleapis.com/auth/tasks";
 /// The Pimalaya Workspace user the service account acts as when
 /// `GTASKS_SERVICE_ACCOUNT_SUBJECT` names none.
 const DEFAULT_SUBJECT: &str = "google@pimalaya.org";
+
+/// How long a socket operation waits for Google: a server gone silent
+/// fails the request rather than blocking the run.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A catalogue over the std net module, and the session its commands
+/// are lent.
+struct Live {
+    app: App<'static>,
+    session: GtasksSession,
+}
 
 /// Read-only pass as the service account.
 #[test]
@@ -127,9 +153,14 @@ fn ical() {
         &mut client,
         |client| {
             let parent = retry("task insert", || {
-                client.task_insert(&list_id, &titled("Groceries"), None, None)
-            })
-            .response;
+                client.app.gtasks_task_insert(
+                    &mut client.session,
+                    &list_id,
+                    &titled("Groceries"),
+                    None,
+                    None,
+                )
+            });
             let parent_id = parent.id.clone().expect("the inserted task carries an id");
 
             let vtodo = concat!(
@@ -150,9 +181,14 @@ fn ical() {
             );
             let task = GtasksTask::from_ical(vtodo.as_bytes()).expect("parse the VTODO");
             let inserted = retry("task insert", || {
-                client.task_insert(&list_id, &task, Some(&parent_id), None)
-            })
-            .response;
+                client.app.gtasks_task_insert(
+                    &mut client.session,
+                    &list_id,
+                    &task,
+                    Some(&parent_id),
+                    None,
+                )
+            });
             let task_id = inserted
                 .id
                 .clone()
@@ -177,9 +213,10 @@ fn ical() {
             let patch = GtasksTask::from_ical(edited.as_bytes()).expect("parse the edit");
             let etag = inserted.etag.as_deref();
             let patched = retry("task patch", || {
-                client.task_patch(&list_id, &task_id, &patch, etag)
-            })
-            .response;
+                client
+                    .app
+                    .gtasks_task_patch(&mut client.session, &list_id, &task_id, &patch, etag)
+            });
 
             assert_eq!(
                 patched.notes,
@@ -201,11 +238,12 @@ fn ical() {
     );
 }
 
-fn account_flow(client: &mut GtasksClientStd) {
+fn account_flow(client: &mut Live) {
     let lists = retry("tasklists list", || {
-        client.tasklists_list(&Default::default())
-    })
-    .response;
+        client
+            .app
+            .gtasks_tasklist_list(&mut client.session, &Default::default())
+    });
 
     assert_eq!(lists.kind.as_deref(), Some("tasks#taskLists"));
     assert!(
@@ -213,12 +251,16 @@ fn account_flow(client: &mut GtasksClientStd) {
         "every principal has a default list"
     );
 
-    let default = retry("default tasklist get", || client.tasklist_get("@default")).response;
+    let default = retry("default tasklist get", || {
+        client
+            .app
+            .gtasks_tasklist_get(&mut client.session, "@default")
+    });
     let ids: Vec<_> = lists.items.iter().filter_map(|l| l.id.as_deref()).collect();
     assert!(ids.contains(&default.id.as_deref().expect("the default list has an id")));
 }
 
-fn tasks_flow(client: &mut GtasksClientStd) {
+fn tasks_flow(client: &mut Live) {
     let title = format!("io-gtasks-test-{}", unix_millis());
     let list_id = tasklist_create(client, &title);
     let other_id = tasklist_create(client, &format!("{title}-other"));
@@ -228,6 +270,7 @@ fn tasks_flow(client: &mut GtasksClientStd) {
         |client| {
             tasklist_metadata(client, &list_id, &title);
             tasks_writes(client, &list_id, &other_id);
+            missing(client, &list_id, &other_id);
         },
         |client| {
             tasklist_delete(client, &list_id);
@@ -236,26 +279,58 @@ fn tasks_flow(client: &mut GtasksClientStd) {
     );
 }
 
-fn tasklist_create(client: &mut GtasksClientStd, title: &str) -> String {
+fn tasklist_create(client: &mut Live, title: &str) -> String {
     let list = GtasksTaskList {
         title: GtasksField::Set(String::from(title)),
         ..Default::default()
     };
 
-    retry("tasklist insert", || client.tasklist_insert(&list))
-        .response
-        .id
-        .expect("the inserted task list carries an id")
+    retry("tasklist insert", || {
+        client
+            .app
+            .gtasks_tasklist_insert(&mut client.session, &list)
+    })
+    .id
+    .expect("the inserted task list carries an id")
 }
 
-fn tasklist_delete(client: &mut GtasksClientStd, id: &str) {
-    if let Err(err) = client.tasklist_delete(id) {
+/// Deletes the other list as a step, then reads what is gone: the
+/// deleted list and a task id the list never held are refused, the list
+/// as not found, neither worth sending again.
+fn missing(client: &mut Live, list_id: &str, other_id: &str) {
+    retry("tasklist delete", || {
+        client
+            .app
+            .gtasks_tasklist_delete(&mut client.session, other_id)
+    });
+
+    let err = client
+        .app
+        .gtasks_tasklist_get(&mut client.session, other_id)
+        .expect_err("a deleted list should not be found");
+    assert!(err.is_not_found(), "{err:?}");
+    assert!(!err.is_retryable(), "{err:?}");
+
+    let err = client
+        .app
+        .gtasks_task_get(&mut client.session, list_id, "io-gtasks-missing")
+        .expect_err("a task id the list never held should be refused");
+    let status = err.status().expect("a refusal carries its status");
+    assert!((400..500).contains(&status), "{err:?}");
+    assert!(!err.is_retryable(), "{err:?}");
+}
+fn tasklist_delete(client: &mut Live, id: &str) {
+    if let Err(err) = client.app.gtasks_tasklist_delete(&mut client.session, id)
+        && !err.is_not_found()
+    {
         report_leftover("task list", id, &err);
     }
 }
 
-fn tasklist_metadata(client: &mut GtasksClientStd, id: &str, title: &str) {
-    let fetched = retry("tasklist get", || client.tasklist_get(id)).response;
+fn tasklist_metadata(client: &mut Live, id: &str, title: &str) {
+    let fetched = retry("tasklist get", || {
+        client.app.gtasks_tasklist_get(&mut client.session, id)
+    });
     assert_eq!(fetched.title.as_deref(), Some(title));
 
     let renamed = format!("{title}-patched");
@@ -263,7 +338,11 @@ fn tasklist_metadata(client: &mut GtasksClientStd, id: &str, title: &str) {
         title: GtasksField::Set(renamed.clone()),
         ..Default::default()
     };
-    let patched = retry("tasklist patch", || client.tasklist_patch(id, &patch)).response;
+    let patched = retry("tasklist patch", || {
+        client
+            .app
+            .gtasks_tasklist_patch(&mut client.session, id, &patch)
+    });
     assert_eq!(patched.title.as_deref(), Some(renamed.as_str()));
 
     let update = GtasksTaskList {
@@ -271,26 +350,43 @@ fn tasklist_metadata(client: &mut GtasksClientStd, id: &str, title: &str) {
         title: GtasksField::Set(String::from(title)),
         ..Default::default()
     };
-    let updated = retry("tasklist update", || client.tasklist_update(id, &update)).response;
+    let updated = retry("tasklist update", || {
+        client
+            .app
+            .gtasks_tasklist_update(&mut client.session, id, &update)
+    });
     assert_eq!(updated.title.as_deref(), Some(title));
 
     let lists = retry("tasklists list", || {
-        client.tasklists_list(&Default::default())
-    })
-    .response;
+        client
+            .app
+            .gtasks_tasklist_list(&mut client.session, &Default::default())
+    });
     assert!(lists.items.iter().any(|l| l.id.as_deref() == Some(id)));
 }
 
-fn tasks_writes(client: &mut GtasksClientStd, list_id: &str, other_id: &str) {
+/// Walks the task writes on `list_id`, moving one task to `other_id`:
+///
+/// - a null field clears, an unset one is left alone, and the read-only
+///   parent rides along without effect;
+/// - a stale etag is refused, a current one lets the write land;
+/// - completing the parent completes its subtask, whose update time moves
+///   so an incremental listing returns it;
+/// - a deletion is a flag an incremental listing returns;
+/// - moving to another list keeps the id and leaves no tombstone behind;
+/// - clearing hides the completed tasks rather than deleting them;
+/// - deleting the parent deletes its subtasks.
+fn tasks_writes(client: &mut Live, list_id: &str, other_id: &str) {
     let parent = GtasksTask {
         notes: GtasksField::Set(String::from("parent notes")),
         due: GtasksField::Set(String::from("2026-11-10T23:30:00-05:00")),
         ..titled("parent")
     };
     let parent = retry("task insert", || {
-        client.task_insert(list_id, &parent, None, None)
-    })
-    .response;
+        client
+            .app
+            .gtasks_task_insert(&mut client.session, list_id, &parent, None, None)
+    });
     let parent_id = parent.id.clone().expect("the inserted task carries an id");
 
     assert_eq!(
@@ -300,24 +396,32 @@ fn tasks_writes(client: &mut GtasksClientStd, list_id: &str, other_id: &str) {
     );
 
     let child = retry("subtask insert", || {
-        client.task_insert(list_id, &titled("child"), Some(&parent_id), None)
-    })
-    .response;
+        client.app.gtasks_task_insert(
+            &mut client.session,
+            list_id,
+            &titled("child"),
+            Some(&parent_id),
+            None,
+        )
+    });
     let child_id = child.id.clone().expect("the inserted task carries an id");
     assert_eq!(child.parent.as_deref(), Some(parent_id.as_str()));
 
     let sibling = retry("sibling insert", || {
-        client.task_insert(list_id, &titled("sibling"), None, Some(&parent_id))
-    })
-    .response;
+        client.app.gtasks_task_insert(
+            &mut client.session,
+            list_id,
+            &titled("sibling"),
+            None,
+            Some(&parent_id),
+        )
+    });
     let sibling_id = sibling.id.clone().expect("the inserted task carries an id");
     assert!(
         sibling.position > parent.position,
         "inserted after its previous sibling"
     );
 
-    // NOTE: a null clears, an unset field is left alone, and the
-    // read-only parent rides along without effect.
     let patch = GtasksTask {
         notes: GtasksField::Null,
         due: GtasksField::Null,
@@ -325,48 +429,74 @@ fn tasks_writes(client: &mut GtasksClientStd, list_id: &str, other_id: &str) {
         ..Default::default()
     };
     let patched = retry("task patch", || {
-        client.task_patch(list_id, &parent_id, &patch, None)
-    })
-    .response;
+        client
+            .app
+            .gtasks_task_patch(&mut client.session, list_id, &parent_id, &patch, None)
+    });
     assert_eq!(patched.title.as_deref(), Some("parent"));
     assert_eq!(patched.notes, GtasksField::Unset);
     assert_eq!(patched.due, GtasksField::Unset);
     assert_eq!(patched.parent, None);
 
-    // NOTE: a stale etag is refused, a current one lets the write land.
     let stale = patched.etag.clone();
     let renamed = retry("task update", || {
-        client.task_update(list_id, &parent_id, &titled("parent renamed"), None)
-    })
-    .response;
+        client.app.gtasks_task_update(
+            &mut client.session,
+            list_id,
+            &parent_id,
+            &titled("parent renamed"),
+            None,
+        )
+    });
 
     let err = client
-        .task_patch(list_id, &parent_id, &titled("stale"), stale.as_deref())
+        .app
+        .gtasks_task_patch(
+            &mut client.session,
+            list_id,
+            &parent_id,
+            &titled("stale"),
+            stale.as_deref(),
+        )
         .expect_err("a stale etag is refused");
     assert!(precondition_failed(&err), "{err:?}");
 
     let err = client
-        .task_delete(list_id, &parent_id, stale.as_deref())
+        .app
+        .gtasks_task_delete(&mut client.session, list_id, &parent_id, stale.as_deref())
         .expect_err("a stale etag is refused");
     assert!(precondition_failed(&err), "{err:?}");
 
     let current = renamed.etag.as_deref();
     let renamed = retry("guarded task patch", || {
-        client.task_patch(list_id, &parent_id, &titled("parent"), current)
-    })
-    .response;
+        client.app.gtasks_task_patch(
+            &mut client.session,
+            list_id,
+            &parent_id,
+            &titled("parent"),
+            current,
+        )
+    });
 
-    // NOTE: completing the parent completes its subtask, whose update
-    // time moves so an incremental listing returns it.
-    let before = retry("task get", || client.task_get(list_id, &child_id)).response;
+    let before = retry("task get", || {
+        client
+            .app
+            .gtasks_task_get(&mut client.session, list_id, &child_id)
+    });
     let done = GtasksTask {
         status: GtasksField::Set(GtasksTaskStatus::Completed),
         ..Default::default()
     };
     retry("task complete", || {
-        client.task_patch(list_id, &parent_id, &done, None)
+        client
+            .app
+            .gtasks_task_patch(&mut client.session, list_id, &parent_id, &done, None)
     });
-    let child = retry("task get", || client.task_get(list_id, &child_id)).response;
+    let child = retry("task get", || {
+        client
+            .app
+            .gtasks_task_get(&mut client.session, list_id, &child_id)
+    });
     assert_eq!(child.status.as_option(), Some(&GtasksTaskStatus::Completed));
     assert!(child.completed.as_option().is_some());
     assert!(
@@ -379,31 +509,37 @@ fn tasks_writes(client: &mut GtasksClientStd, list_id: &str, other_id: &str) {
         ..Default::default()
     };
     let reopened = retry("task reopen", || {
-        client.task_patch(list_id, &parent_id, &undone, None)
-    })
-    .response;
+        client
+            .app
+            .gtasks_task_patch(&mut client.session, list_id, &parent_id, &undone, None)
+    });
     assert_eq!(
         reopened.completed,
         GtasksField::Unset,
         "reopening drops the time"
     );
 
-    // NOTE: a deletion is a flag an incremental listing returns.
     let since = renamed
         .updated
         .clone()
         .expect("a task carries its update time");
     retry("task delete", || {
-        client.task_delete(list_id, &sibling_id, None)
+        client
+            .app
+            .gtasks_task_delete(&mut client.session, list_id, &sibling_id, None)
     });
 
-    let incremental = GtasksTasksListParams {
+    let incremental = GtasksTaskListParams {
         updated_min: Some(&since),
         show_deleted: true,
         show_hidden: true,
         ..Default::default()
     };
-    let changed = retry("tasks list", || client.tasks_list(list_id, &incremental)).response;
+    let changed = retry("tasks list", || {
+        client
+            .app
+            .gtasks_task_list(&mut client.session, list_id, &incremental)
+    });
     let deleted = changed
         .items
         .iter()
@@ -412,9 +548,10 @@ fn tasks_writes(client: &mut GtasksClientStd, list_id: &str, other_id: &str) {
     assert_eq!(deleted.deleted, GtasksField::Set(true));
 
     let listed = retry("tasks list", || {
-        client.tasks_list(list_id, &Default::default())
-    })
-    .response;
+        client
+            .app
+            .gtasks_task_list(&mut client.session, list_id, &Default::default())
+    });
     assert!(
         listed
             .items
@@ -423,10 +560,9 @@ fn tasks_writes(client: &mut GtasksClientStd, list_id: &str, other_id: &str) {
         "a default listing hides deleted tasks"
     );
 
-    // NOTE: moving to another list keeps the id and leaves no
-    // tombstone behind.
     let moved = retry("task move", || {
-        client.task_move(
+        client.app.gtasks_task_move(
+            &mut client.session,
             list_id,
             &child_id,
             &GtasksTaskMoveParams {
@@ -434,17 +570,20 @@ fn tasks_writes(client: &mut GtasksClientStd, list_id: &str, other_id: &str) {
                 ..Default::default()
             },
         )
-    })
-    .response;
+    });
     assert_eq!(moved.id.as_deref(), Some(child_id.as_str()));
     assert_eq!(moved.parent, None);
 
-    let everything = GtasksTasksListParams {
+    let everything = GtasksTaskListParams {
         show_deleted: true,
         show_hidden: true,
         ..Default::default()
     };
-    let source = retry("tasks list", || client.tasks_list(list_id, &everything)).response;
+    let source = retry("tasks list", || {
+        client
+            .app
+            .gtasks_task_list(&mut client.session, list_id, &everything)
+    });
     assert!(
         source
             .items
@@ -452,10 +591,14 @@ fn tasks_writes(client: &mut GtasksClientStd, list_id: &str, other_id: &str) {
             .all(|t| t.id.as_deref() != Some(&child_id))
     );
 
-    // NOTE: clearing hides the completed tasks rather than deleting
-    // them.
-    retry("tasks clear", || client.tasks_clear(other_id));
-    let cleared = retry("tasks list", || client.tasks_list(other_id, &everything)).response;
+    retry("tasks clear", || {
+        client.app.gtasks_task_clear(&mut client.session, other_id)
+    });
+    let cleared = retry("tasks list", || {
+        client
+            .app
+            .gtasks_task_list(&mut client.session, other_id, &everything)
+    });
     let hidden = cleared
         .items
         .iter()
@@ -464,16 +607,26 @@ fn tasks_writes(client: &mut GtasksClientStd, list_id: &str, other_id: &str) {
     assert_eq!(hidden.hidden, Some(true));
     assert_eq!(hidden.deleted, GtasksField::Unset);
 
-    // NOTE: deleting the parent deletes its subtasks.
     let child = retry("subtask insert", || {
-        client.task_insert(list_id, &titled("child 2"), Some(&parent_id), None)
-    })
-    .response;
+        client.app.gtasks_task_insert(
+            &mut client.session,
+            list_id,
+            &titled("child 2"),
+            Some(&parent_id),
+            None,
+        )
+    });
     let child_id = child.id.clone().expect("the inserted task carries an id");
     retry("task delete", || {
-        client.task_delete(list_id, &parent_id, None)
+        client
+            .app
+            .gtasks_task_delete(&mut client.session, list_id, &parent_id, None)
     });
-    let child = retry("task get", || client.task_get(list_id, &child_id)).response;
+    let child = retry("task get", || {
+        client
+            .app
+            .gtasks_task_get(&mut client.session, list_id, &child_id)
+    });
     assert_eq!(child.deleted, GtasksField::Set(true));
 }
 
@@ -485,8 +638,8 @@ fn titled(title: &str) -> GtasksTask {
     }
 }
 
-fn precondition_failed(err: &GtasksClientStdError) -> bool {
-    matches!(err, GtasksClientStdError::Send(err) if err.is_precondition_failed())
+fn precondition_failed(err: &GtasksSendError) -> bool {
+    err.is_precondition_failed()
 }
 
 /// Who the run acts as.
@@ -498,11 +651,21 @@ enum Principal {
     Delegated,
 }
 
-fn connect(principal: Principal) -> GtasksClientStd {
+fn connect(principal: Principal) -> Live {
     env_logger::try_init().ok();
 
-    GtasksClientStd::connect(token(principal), GtasksClientStdConnectOptions::default())
-        .expect("connect")
+    let view = NetView {
+        connect_timeout: Some(TIMEOUT),
+        read_timeout: Some(TIMEOUT),
+        write_timeout: Some(TIMEOUT),
+        ..NetView::default()
+    };
+    let mut app = App::new(&Config(Arc::new(view)));
+
+    let token = token(&mut app, principal);
+    let session = GtasksSession::new(SecretString::from(format!("Bearer {token}")));
+
+    Live { app, session }
 }
 
 /// The bearer token the run authenticates with.
@@ -512,7 +675,7 @@ fn connect(principal: Principal) -> GtasksClientStd {
 /// inline in `GTASKS_SERVICE_ACCOUNT_KEY` or at the path
 /// `GTASKS_SERVICE_ACCOUNT_KEY_FILE`, is traded for a fresh token,
 /// acting as `GTASKS_SERVICE_ACCOUNT_SUBJECT` for a delegated principal.
-fn token(principal: Principal) -> String {
+fn token(app: &mut App, principal: Principal) -> String {
     if let Ok(token) = env::var("GTASKS_ACCESS_TOKEN") {
         return token;
     }
@@ -525,8 +688,8 @@ fn token(principal: Principal) -> String {
     };
 
     match principal {
-        Principal::ServiceAccount => mint_token(&key, None),
-        Principal::Delegated => mint_token(&key, Some(subject())),
+        Principal::ServiceAccount => mint_token(app, &key, None),
+        Principal::Delegated => mint_token(app, &key, Some(subject())),
     }
 }
 
@@ -568,7 +731,10 @@ fn default_token_uri() -> String {
 /// Signs a JWT bearer assertion with the service account key and trades
 /// it for an access token (RFC 7523 section 2.1), acting as `subject`
 /// when one is given and as the service account itself otherwise.
-fn mint_token(key: &str, subject: Option<String>) -> String {
+///
+/// `iat` and `exp` come from the clock here, through the session; the
+/// coroutines underneath stay clock-free.
+fn mint_token(app: &mut App, key: &str, subject: Option<String>) -> String {
     let key: ServiceAccountKey =
         serde_json::from_str(key).expect("the service account key is valid JSON");
 
@@ -577,9 +743,7 @@ fn mint_token(key: &str, subject: Option<String>) -> String {
 
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a valid URL");
 
-    let mut client =
-        Oauth20ClientStd::connect(token_uri, &Tls::default(), key.client_email.as_str())
-            .expect("connect to the token endpoint");
+    let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -588,10 +752,8 @@ fn mint_token(key: &str, subject: Option<String>) -> String {
         ..Default::default()
     };
 
-    // NOTE: iat and exp come from the clock here, in the std client;
-    // the coroutine layer underneath stays clock-free.
-    let assertion = client
-        .sign_jwt_bearer_assertion(&signer, claims, None, Duration::from_secs(600))
+    let assertion = session
+        .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
 
     let params = Oauth20JwtBearerGrantRequestParams {
@@ -599,8 +761,8 @@ fn mint_token(key: &str, subject: Option<String>) -> String {
         scope: Default::default(),
     };
 
-    let response = client
-        .request_jwt_bearer_grant(params)
+    let response = app
+        .oauth20_jwt_bearer_grant_request(&mut session, params)
         .expect("trade the assertion for an access token");
 
     match response {
@@ -624,10 +786,10 @@ fn unix_millis() -> u128 {
 /// These flows run against a real account and every step panics on
 /// failure, so a teardown written as the last statements of a flow
 /// would be skipped the moment anything goes wrong.
-fn with_cleanup<B, C>(client: &mut GtasksClientStd, body: B, cleanup: C)
+fn with_cleanup<B, C>(client: &mut Live, body: B, cleanup: C)
 where
-    B: FnOnce(&mut GtasksClientStd),
-    C: FnOnce(&mut GtasksClientStd),
+    B: FnOnce(&mut Live),
+    C: FnOnce(&mut Live),
 {
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| body(client)));
 
@@ -646,7 +808,7 @@ fn report_leftover(what: &str, id: &str, err: &dyn Debug) {
 
 /// Runs a call, retrying with a growing delay while Google rate limits
 /// it, and panics on any other error.
-fn retry<T>(what: &str, mut call: impl FnMut() -> Result<T, GtasksClientStdError>) -> T {
+fn retry<T>(what: &str, mut call: impl FnMut() -> Result<T, GtasksSendError>) -> T {
     let mut delay = Duration::from_secs(2);
 
     for attempt in 1..=6 {
@@ -664,11 +826,7 @@ fn retry<T>(what: &str, mut call: impl FnMut() -> Result<T, GtasksClientStdError
     unreachable!("the last attempt either returns or panics")
 }
 
-fn rate_limited(err: &GtasksClientStdError) -> bool {
-    let GtasksClientStdError::Send(err) = err else {
-        return false;
-    };
-
+fn rate_limited(err: &GtasksSendError) -> bool {
     err.is_retryable()
         || (err.status() == Some(403) && {
             let message = err.to_string().to_lowercase();

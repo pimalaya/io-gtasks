@@ -1,253 +1,146 @@
-//! Offline coverage of the standard blocking client: its methods run
-//! against a scripted stream replaying canned HTTP responses, plus the
-//! error paths a real stream can take.
+//! # Commands
+//!
+//! The session the commands are lent, driven by hand over io-net's
+//! vocabulary: each yield answered in process, up to the first read, so
+//! that what it connects with is read back without a network. Also the
+//! bounds of the async commands and the failures of the coroutines as a
+//! host reports them.
 
-#![cfg(feature = "std")]
+mod scripted;
 
-mod common;
+use core::{future::Future, pin::pin};
 
-use std::{
-    collections::VecDeque,
-    io::{Error as IoError, Read, Result as IoResult, Write},
+use io_free::{
+    buffer::{Handle, ReadBuffers},
+    io::Io,
+    pump::{Pump, PumpState},
+    vocab::Yields,
 };
-
-use common::*;
 use io_gtasks::v1::{
-    client::{GtasksClientStd, GtasksClientStdError},
-    field::GtasksField,
+    client::{GtasksRunAsync, GtasksSession},
     rest::{
-        tasklists::GtasksTaskList,
-        tasks::{GtasksTask, r#move::GtasksTaskMoveParams},
+        tasklists::{get::gtasks_tasklist_get, list::gtasks_tasklist_list},
+        tasks::{clear::gtasks_task_clear, delete::gtasks_task_delete, get::gtasks_task_get},
     },
 };
+use io_http::{coroutine::HttpSendError, rfc9112::send::Http11SendError};
+use io_net::{
+    Net, NetClose, NetError, NetWrite, NetYield,
+    connect::{NetConnect, NetProfile},
+    tls::NetTlsUpgrade,
+};
 
-/// Stream replaying canned HTTP responses: each read pops and serves
-/// the next response whole; each write is recorded as one request so a
-/// test can assert on the requests the client produced.
-struct ScriptedStream {
-    responses: VecDeque<Vec<u8>>,
-    requests: Vec<String>,
-}
+use crate::scripted::*;
 
-impl ScriptedStream {
-    fn new(responses: impl IntoIterator<Item = Vec<u8>>) -> Self {
-        Self {
-            responses: responses.into_iter().collect(),
-            requests: Vec::new(),
+/// Drives `coroutine` over io-net's vocabulary by hand, each connection
+/// opening and each TLS upgrade and write succeeding, up to its first
+/// read; gives the profile of each connection opened.
+fn connects<F: Future>(coroutine: F) -> Vec<NetProfile> {
+    let coroutine = pin!(coroutine);
+    let mut pump = Pump::<Net, _, _>::new(coroutine, ReadBuffers::new(64, 64 * 1024));
+    let mut profiles = Vec::new();
+
+    loop {
+        match pump.resume() {
+            PumpState::Yielded { request, answer } => match request {
+                NetYield::Connect(to) => {
+                    let handle = Handle(profiles.len() as u32);
+                    profiles.push(to.profile);
+                    answer.reply(<Net as Yields<NetConnect>>::reply(Ok(handle)));
+                }
+                NetYield::TlsUpgrade(_) => {
+                    answer.reply(<Net as Yields<NetTlsUpgrade>>::reply(Ok(())));
+                }
+                NetYield::Write(_) => {
+                    answer.reply(<Net as Yields<NetWrite>>::reply(Ok(())));
+                }
+                NetYield::Close(_) => {
+                    answer.reply(<Net as Yields<NetClose>>::reply(Ok(())));
+                }
+                NetYield::Read(_) => break profiles,
+                _ => panic!("unexpected network request"),
+            },
+            PumpState::Complete(_) => break profiles,
         }
     }
 }
 
-impl Read for ScriptedStream {
-    fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-        let Some(response) = self.responses.pop_front() else {
-            return Ok(0);
-        };
-
-        assert!(response.len() <= buf.len(), "scripted response too large");
-        buf[..response.len()].copy_from_slice(&response);
-        Ok(response.len())
-    }
-}
-
-impl Write for ScriptedStream {
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        self.requests
-            .push(String::from_utf8_lossy(buf).into_owned());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
-    }
-}
-
-/// Stream failing every read, to surface I/O errors out of the client.
-struct FailingStream;
-
-impl Read for FailingStream {
-    fn read(&mut self, _: &mut [u8]) -> IoResult<usize> {
-        Err(IoError::other("scripted read failure"))
-    }
-}
-
-impl Write for FailingStream {
-    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> IoResult<()> {
-        Ok(())
-    }
-}
-
-/// Client whose stream serves the given responses in order.
-fn client(responses: Vec<Vec<u8>>) -> GtasksClientStd {
-    GtasksClientStd::new(ScriptedStream::new(responses), "fake-token")
-}
-
-/// The requests the client wrote to its scripted stream, in order.
-fn requests(client: &mut GtasksClientStd) -> Vec<String> {
-    let stream = client
-        .stream
-        .as_any_mut()
-        .downcast_mut::<ScriptedStream>()
-        .expect("the client still owns its scripted stream");
-
-    stream.requests.clone()
-}
-
-/// The request line of each request the client wrote.
-fn request_lines(client: &mut GtasksClientStd) -> Vec<String> {
-    requests(client)
-        .iter()
-        .map(|request| String::from(request_line(request)))
-        .collect()
-}
-
+/// Every request connects with the session's profile, whatever profile
+/// its coroutine asked.
 #[test]
-fn walks_a_task_list_lifecycle() {
-    let list = r#"{"id":"list-1","title":"Groceries"}"#;
-    let mut client = client(vec![
-        json_response("200 OK", &format!(r#"{{"items":[{list}]}}"#)),
-        json_response("200 OK", list),
-        json_response("200 OK", list),
-        json_response("200 OK", list),
-        json_response("200 OK", list),
-        empty_response("204 No Content"),
-    ]);
-    let tasklist = GtasksTaskList {
-        title: GtasksField::Set(String::from("Groceries")),
-        ..Default::default()
-    };
+fn a_command_connects_with_the_session_profile() {
+    let mut session = GtasksSession::new(auth());
+    session.profile = NetProfile(3);
+    let params = Default::default();
+    let run = session.run(Io::<Net>::new(), async |http, auth| {
+        gtasks_tasklist_list(http, auth, &params).await
+    });
 
-    let listed = client.tasklists_list(&Default::default()).unwrap().response;
-    assert_eq!(listed.items.len(), 1);
+    assert_eq!(connects(run), [NetProfile(3)]);
+}
 
-    client.tasklist_get("list-1").unwrap();
-    client.tasklist_insert(&tasklist).unwrap();
-    client.tasklist_update("list-1", &tasklist).unwrap();
-    client.tasklist_patch("list-1", &tasklist).unwrap();
-    client.tasklist_delete("list-1").unwrap();
+/// The futures of the async commands move onto a spawned task, whatever
+/// the catalogue they run on: checked when the test compiles, over any
+/// runner, each future coerced to `dyn Send`.
+#[test]
+fn async_commands_are_send() {
+    fn _check<R: GtasksRunAsync>(app: &mut R, session: &mut GtasksSession) {
+        let send = |_: &dyn Send| {};
+        let task = Default::default();
 
-    assert_eq!(
-        request_lines(&mut client),
-        [
-            "GET /tasks/v1/users/@me/lists",
-            "GET /tasks/v1/users/@me/lists/list-1",
-            "POST /tasks/v1/users/@me/lists",
-            "PUT /tasks/v1/users/@me/lists/list-1",
-            "PATCH /tasks/v1/users/@me/lists/list-1",
-            "DELETE /tasks/v1/users/@me/lists/list-1",
-        ]
+        send(&app.gtasks_tasklist_list(session, &Default::default()));
+        send(&app.gtasks_task_list(session, "@default", &Default::default()));
+        send(&app.gtasks_task_patch(session, "list-1", "task-1", &task, Some("\"e\"")));
+        send(&app.gtasks_task_move(session, "list-1", "task-1", &Default::default()));
+    }
+}
+
+/// The same network failure reads the same whatever the coroutine, and a
+/// failure of the Tasks API's own reads as none.
+#[test]
+fn http_send_error_tells_the_network_from_a_refusal() {
+    let auth = auth();
+
+    let connect = fail(HttpSendError::Connect(NetError::TimedOut));
+    let run = script(
+        gtasks_tasklist_list(IO, &auth, &Default::default()),
+        vec![connect],
     );
-}
-
-#[test]
-fn walks_a_task_lifecycle() {
-    let task = r#"{"id":"task-1","title":"Buy milk"}"#;
-    let mut client = client(vec![
-        json_response("200 OK", &format!(r#"{{"items":[{task}]}}"#)),
-        json_response("200 OK", task),
-        json_response("200 OK", task),
-        json_response("200 OK", task),
-        json_response("200 OK", task),
-        json_response("200 OK", task),
-        empty_response("204 No Content"),
-        empty_response("204 No Content"),
-    ]);
-    let body = GtasksTask {
-        title: GtasksField::Set(String::from("Buy milk")),
-        ..Default::default()
-    };
-    let to_other_list = GtasksTaskMoveParams {
-        destination_tasklist: Some("list-2"),
-        ..Default::default()
-    };
-
-    let listed = client
-        .tasks_list("list-1", &Default::default())
-        .unwrap()
-        .response;
-    assert_eq!(listed.items.len(), 1);
-
-    client.task_get("list-1", "task-1").unwrap();
-    client
-        .task_insert("list-1", &body, Some("task-0"), None)
-        .unwrap();
-    client
-        .task_update("list-1", "task-1", &body, Some("\"tag-1\""))
-        .unwrap();
-    client.task_patch("list-1", "task-1", &body, None).unwrap();
-    client
-        .task_move("list-1", "task-1", &to_other_list)
-        .unwrap();
-    client.task_delete("list-1", "task-1", None).unwrap();
-    client.tasks_clear("list-1").unwrap();
-
-    assert_eq!(
-        request_lines(&mut client),
-        [
-            "GET /tasks/v1/lists/list-1/tasks",
-            "GET /tasks/v1/lists/list-1/tasks/task-1",
-            "POST /tasks/v1/lists/list-1/tasks?parent=task-0",
-            "PUT /tasks/v1/lists/list-1/tasks/task-1",
-            "PATCH /tasks/v1/lists/list-1/tasks/task-1",
-            "POST /tasks/v1/lists/list-1/tasks/task-1/move?destinationTasklist=list-2",
-            "DELETE /tasks/v1/lists/list-1/tasks/task-1",
-            "POST /tasks/v1/lists/list-1/clear",
-        ]
-    );
-
-    let guarded: Vec<_> = requests(&mut client)
-        .into_iter()
-        .filter(|request| request.contains("If-Match: \"tag-1\""))
-        .collect();
-    assert_eq!(guarded.len(), 1);
-    assert!(guarded[0].starts_with("PUT "), "got: {guarded:?}");
-}
-
-#[test]
-fn surfaces_an_api_error() {
-    let body = r#"{"error":{"code":404,"message":"Not Found"}}"#;
-    let mut client = client(vec![json_response("404 Not Found", body)]);
-
-    let Err(err) = client.tasklist_get("missing") else {
-        panic!("expected an API error");
-    };
-
+    let err = run.output.unwrap_err();
     assert!(
-        matches!(&err, GtasksClientStdError::Send(send) if send.status() == Some(404)),
-        "got: {err}"
+        matches!(err.http_send_error(), Some(HttpSendError::Connect(_))),
+        "{err:?}"
     );
-}
 
-#[test]
-fn surfaces_a_stream_failure() {
-    let mut client = GtasksClientStd::new(FailingStream, "fake-token");
+    let lost = fail(HttpSendError::Net(NetError::Eof));
+    let run = script(
+        gtasks_task_delete(IO, &auth, "list-1", "task-1", None),
+        vec![lost],
+    );
+    let err = run.output.unwrap_err();
+    assert!(
+        matches!(err.http_send_error(), Some(HttpSendError::Net(_))),
+        "{err:?}"
+    );
 
-    let Err(err) = client.tasklist_get("@default") else {
-        panic!("expected an I/O error");
-    };
+    let cut = fail(HttpSendError::Send(Http11SendError::Eof));
+    let run = script(gtasks_task_clear(IO, &auth, "list-1"), vec![cut]);
+    let err = run.output.unwrap_err();
+    assert!(
+        matches!(err.http_send_error(), Some(HttpSendError::Send(_))),
+        "{err:?}"
+    );
 
-    assert!(matches!(err, GtasksClientStdError::Io(_)), "got: {err}");
-}
+    let refused = fail(HttpSendError::UrlMissingHost);
+    let run = script(gtasks_tasklist_get(IO, &auth, "@default"), vec![refused]);
+    let err = run.output.unwrap_err();
+    assert!(err.http_send_error().is_none(), "{err:?}");
 
-#[test]
-fn swaps_its_stream() {
-    let mut client = GtasksClientStd::new(FailingStream, "fake-token");
-    client.set_stream(ScriptedStream::new([json_response("200 OK", "{}")]));
-
-    client
-        .tasklist_get("@default")
-        .expect("tasklist get after the swap");
-}
-
-#[test]
-fn keeps_the_token_out_of_its_debug_output() {
-    let client = client(vec![]);
-    let debug = format!("{client:?}");
-
-    assert!(debug.contains("GtasksClientStd"), "got: {debug}");
-    assert!(!debug.contains("fake-token"), "got: {debug}");
+    let run = script(
+        gtasks_task_get(IO, &auth, "list-1", "task-1"),
+        vec![send(403, b"")],
+    );
+    let err = run.output.unwrap_err();
+    assert!(err.http_send_error().is_none(), "{err:?}");
+    assert_eq!(err.status(), Some(403), "{err:?}");
 }

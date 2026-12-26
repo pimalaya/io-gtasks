@@ -1,86 +1,110 @@
-//! HTTP/JSON transport every Google Tasks coroutine delegates to.
+//! # The exchange every Google Tasks coroutine runs
 //!
-//! Builds the authorized request and parses the JSON response, or the
-//! Tasks error envelope on failure.
+//! [`gtasks_request`], [`gtasks_request_json`] and [`gtasks_request_with`]
+//! build the authorized request (the `Authorization` header value, JSON in
+//! and out, an optional entity tag guard); [`gtasks_send`] asks it with one
+//! [`HttpSend`] and parses either the 2xx body or the Tasks error envelope
+//! into [`GtasksSendError`]. A 3xx fails with
+//! [`GtasksSendError::UnexpectedRedirect`]: Tasks calls follow no redirect.
 //!
 //! Tasks API reference: <https://developers.google.com/workspace/tasks/reference/rest>.
+//!
+//! # Example
+//!
+//! A raw call, for a request no command covers, run through the session
+//! of the commands on the application's catalogue:
+//!
+//! ```rust,ignore
+//! use io_free::run::Run;
+//! use io_gtasks::v1::{
+//!     client::GtasksSession,
+//!     send::{gtasks_api_url, gtasks_request, gtasks_send},
+//! };
+//! use secrecy::SecretString;
+//! use serde_json::Value;
+//!
+//! let mut session = GtasksSession::new(SecretString::from("Bearer token"));
+//! let url = gtasks_api_url(&["users", "@me", "lists"])?;
+//!
+//! let lists = app.run(|io| {
+//!     session.run(io, async move |http, auth| {
+//!         let request = gtasks_request(auth, "GET", url)?;
+//!         gtasks_send::<_, Value>(http, request).await
+//!     })
+//! })?;
+//! ```
 
-use core::{marker::PhantomData, time::Duration};
+use core::{fmt, time::Duration};
 
 use alloc::{
-    format,
+    boxed::Box,
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_free::{io::Io, vocab::Yields};
 use io_http::{
-    coroutine::*,
-    rfc3986::path::{HttpUrlBuildError, http_url_build},
-    rfc6750::bearer::HttpAuthBearer,
-    rfc9110::{
-        request::HttpRequest,
-        send::{HttpSendOutput, HttpSendYield},
+    coroutine::{HttpSend, HttpSendError, HttpSendParams, http_send, http_send_error},
+    rfc3986::{
+        path::{HttpUrlBuildError, http_url_build},
+        query::HttpQuerySerializeError,
+        redact::HttpUrlLog,
     },
-    rfc9112::send::{Http11Send, Http11SendError},
+    rfc9110::{request::HttpRequest, response::HttpResponse, send::HttpRedirect},
+    rfc9112::send::Http11SendError,
 };
 use log::{debug, trace};
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use thiserror::Error;
 use url::Url;
-
-use crate::coroutine::*;
 
 /// Base URL of the Google Tasks REST API v1.
 pub const GTASKS_API_BASE: &str = "https://tasks.googleapis.com/tasks/v1/";
 
-/// Unit marker deserialized from empty 2xx bodies (delete, clear).
-#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
-pub struct GtasksNoResponse;
-
-impl<'de> Deserialize<'de> for GtasksNoResponse {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
-        Ok(Self)
-    }
-}
-
 /// Errors that can occur during a Google Tasks exchange.
-#[derive(Debug, Error)]
 pub enum GtasksSendError {
-    /// The underlying HTTP exchange failed.
-    #[error("Tasks HTTP request failed: {0}")]
-    Send(#[from] Http11SendError),
+    /// The HTTP exchange failed: the connection could not open
+    /// ([`HttpSendError::Connect`]), was lost ([`HttpSendError::Net`]),
+    /// or the response could not be read; or the request was refused
+    /// before any byte of it was sent ([`HttpSendError::is_refused`]),
+    /// its head apart, which fails with [`Self::InvalidRequest`].
+    Send(HttpSendError),
     /// The request body could not be serialized to JSON.
-    #[error("Tasks request serialization failed: {0}")]
-    SerializeRequest(#[source] serde_json::Error),
+    SerializeRequest(serde_json::Error),
     /// The 2xx response body could not be parsed as JSON.
-    #[error("Tasks response parsing failed: {0}")]
-    ParseResponse(#[source] serde_json::Error),
+    ParseResponse(serde_json::Error),
     /// The request URL could not be built.
-    #[error("Tasks URL parsing failed: {0}")]
-    ParseUrl(#[from] url::ParseError),
+    ParseUrl(url::ParseError),
     /// The request was refused before being sent.
-    #[error("Invalid Tasks request: {0}")]
     InvalidRequest(String),
     /// Tasks returned a non-2xx status with its error envelope.
-    #[error("{0}")]
-    Api(GtasksApiError),
-    /// The server answered with a redirect, which is never followed.
-    #[error("Tasks server returned an unexpected redirect")]
-    UnexpectedRedirect,
+    Api(Box<GtasksApiError>),
+    /// The server answered with a redirect, to this URL, which is never
+    /// followed.
+    UnexpectedRedirect(Url),
 }
 
 impl GtasksSendError {
     /// Returns the API error when Tasks answered with a non-2xx status.
     pub fn api(&self) -> Option<&GtasksApiError> {
         match self {
-            Self::Api(err) => Some(err),
+            Self::Api(err) => Some(err.as_ref()),
             _ => None,
         }
+    }
+
+    /// The HTTP exchange failure: the connection could not be opened
+    /// ([`HttpSendError::Connect`]), failed once the exchange started
+    /// ([`HttpSendError::Net`]), or the response could not be read
+    /// ([`HttpSendError::Send`]).
+    ///
+    /// `None` for every other variant, and for a request refused before
+    /// any byte of it was sent ([`HttpSendError::is_refused`]), which
+    /// fails the same way when sent again: io-http's
+    /// [`http_send_error`] over the source chain.
+    pub fn http_send_error(&self) -> Option<&HttpSendError> {
+        http_send_error(self)
     }
 
     /// Returns the HTTP status code when the error is an API error.
@@ -113,8 +137,79 @@ impl GtasksSendError {
 
     /// Whether the error is a failed entity tag guard (412), meaning
     /// the task moved since the etag the write carried was read.
+    ///
+    /// A PUT or a DELETE lost with a reused connection is never sent again
+    /// by io-http's layer: it fails with the network error that lost it,
+    /// written once, since its first attempt may have landed. A caller
+    /// sending it again after such a loss reads a 412 from its own landed
+    /// write, which moved the etag the second carries: read the task again
+    /// before sending the write again.
     pub fn is_precondition_failed(&self) -> bool {
         matches!(self.status(), Some(412))
+    }
+}
+
+impl fmt::Display for GtasksSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(_) => write!(f, "Tasks HTTP request failed"),
+            Self::SerializeRequest(_) => write!(f, "Tasks request serialization failed"),
+            Self::ParseResponse(_) => write!(f, "Tasks response parsing failed"),
+            Self::ParseUrl(_) => write!(f, "Tasks URL parsing failed"),
+            Self::InvalidRequest(reason) => write!(f, "Invalid Tasks request: {reason}"),
+            Self::Api(err) => fmt::Display::fmt(err, f),
+            Self::UnexpectedRedirect(url) => {
+                let url = HttpUrlLog(url.as_str());
+                write!(f, "Tasks server returned an unexpected redirect to {url}")
+            }
+        }
+    }
+}
+
+impl core::error::Error for GtasksSendError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            Self::SerializeRequest(err) | Self::ParseResponse(err) => Some(err),
+            Self::ParseUrl(err) => Some(err),
+            Self::Api(err) => err.source(),
+            Self::InvalidRequest(_) | Self::UnexpectedRedirect(_) => None,
+        }
+    }
+}
+
+impl From<HttpSendError> for GtasksSendError {
+    fn from(err: HttpSendError) -> Self {
+        Self::Send(err)
+    }
+}
+
+impl From<url::ParseError> for GtasksSendError {
+    fn from(err: url::ParseError) -> Self {
+        Self::ParseUrl(err)
+    }
+}
+
+impl From<HttpQuerySerializeError> for GtasksSendError {
+    fn from(err: HttpQuerySerializeError) -> Self {
+        Self::InvalidRequest(err.to_string())
+    }
+}
+
+impl fmt::Debug for GtasksSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(err) => f.debug_tuple("Send").field(err).finish(),
+            Self::SerializeRequest(err) => f.debug_tuple("SerializeRequest").field(err).finish(),
+            Self::ParseResponse(err) => f.debug_tuple("ParseResponse").field(err).finish(),
+            Self::ParseUrl(err) => f.debug_tuple("ParseUrl").field(err).finish(),
+            Self::InvalidRequest(reason) => f.debug_tuple("InvalidRequest").field(reason).finish(),
+            Self::Api(err) => f.debug_tuple("Api").field(err).finish(),
+            Self::UnexpectedRedirect(url) => {
+                let url = HttpUrlLog(url.as_str());
+                f.debug_tuple("UnexpectedRedirect").field(&url).finish()
+            }
+        }
     }
 }
 
@@ -123,8 +218,7 @@ impl GtasksSendError {
 /// Beside its code and message, the envelope lists reasons in
 /// `errors[]` and `details[]` and a canonical `status`: they are kept
 /// so callers match on codes rather than on the message text.
-#[derive(Debug, Clone, Default, Eq, PartialEq, Error)]
-#[error("Tasks API returned HTTP {status}: {message}")]
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
 pub struct GtasksApiError {
     /// The effective status code: `error.code` when present, the HTTP
     /// status otherwise.
@@ -144,16 +238,17 @@ pub struct GtasksApiError {
     /// `Retry-After` header in its seconds form, else the delay of
     /// `error.details[]` (`google.rpc.RetryInfo`).
     pub retry_after: Option<Duration>,
-    /// Whether the server allows reusing the TCP/TLS connection.
-    pub keep_alive: bool,
+    /// The method of the refused request, as sent: [`gtasks_send`] fills
+    /// it in, [`Self::parse`] leaves it empty.
+    pub method: String,
 }
 
 impl GtasksApiError {
     /// Reads the Tasks error envelope out of a non-2xx body, falling
     /// back to the raw body as message.
     ///
-    /// The body tells neither the `Retry-After` header nor the
-    /// connection reuse: the exchange fills those in.
+    /// The body does not tell the `Retry-After` header nor the method of
+    /// the request: the exchange fills them in.
     pub fn parse(http_status: u16, body: &[u8]) -> Self {
         let (status, message) = parse_api_error(http_status, body);
         let mut err = Self {
@@ -209,9 +304,19 @@ impl GtasksApiError {
     }
 
     /// Whether the request is worth sending again later: rate limited
-    /// ([`Self::is_rate_limited`]) or a transient 5xx.
+    /// ([`Self::is_rate_limited`]), whatever its method, since Google
+    /// took none of it; or a transient 5xx (500, 502, 503, 504) to a safe
+    /// method (GET, HEAD, OPTIONS, TRACE).
+    ///
+    /// A write answered by a 5xx may have landed, so it is not worth
+    /// sending again as it is: read the resource again first. An error
+    /// whose [`Self::method`] is empty, built by [`Self::parse`], reads
+    /// as a write.
     pub fn is_retryable(&self) -> bool {
-        self.is_rate_limited() || matches!(self.status, 500 | 502 | 503 | 504)
+        let transient = matches!(self.status, 500 | 502 | 503 | 504);
+        let safe = matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE");
+
+        self.is_rate_limited() || (transient && safe)
     }
 
     /// Whether the target of the request does not exist (404).
@@ -220,266 +325,195 @@ impl GtasksApiError {
     }
 }
 
-/// Terminal value of a successful Google Tasks exchange.
-#[derive(Clone, Debug)]
-pub struct GtasksSendOutput<T> {
-    /// The parsed 2xx response body.
-    pub response: T,
-    /// Whether the server allows reusing the TCP/TLS connection.
-    pub keep_alive: bool,
-}
+impl fmt::Display for GtasksApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            status, message, ..
+        } = self;
 
-/// I/O-free coroutine sending one authorized HTTP request and parsing
-/// the JSON response into `T`.
-pub struct GtasksSend<T> {
-    state: State,
-    _phantom: PhantomData<T>,
-}
-
-impl<T: DeserializeOwned> GtasksSend<T> {
-    /// Builds a GET request against the given URL.
-    pub fn get(auth: &HttpAuthBearer, url: Url) -> Self {
-        Self::with_method(auth, "GET", url, None, Vec::new())
-    }
-
-    /// Builds a DELETE request against the given URL.
-    pub fn delete(auth: &HttpAuthBearer, url: Url) -> Self {
-        Self::with_method(auth, "DELETE", url, None, Vec::new())
-    }
-
-    /// Builds a DELETE request guarded by an entity tag.
-    ///
-    /// See [`Self::with_guard`] for what the guard does.
-    pub fn delete_if_match(
-        auth: &HttpAuthBearer,
-        url: Url,
-        if_match: Option<&str>,
-    ) -> Result<Self, GtasksSendError> {
-        Self::with_guard(auth, "DELETE", url, None, Vec::new(), if_match)
-    }
-
-    /// Builds a POST request with no body, for the custom verbs that
-    /// take all their input from the query (clear, move).
-    pub fn post_empty(auth: &HttpAuthBearer, url: Url) -> Self {
-        Self::with_method(auth, "POST", url, Some("application/json"), Vec::new())
-    }
-
-    /// Builds a POST request with the given value as JSON body.
-    pub fn post_json<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-    ) -> Result<Self, GtasksSendError> {
-        let body = serde_json::to_vec(body).map_err(GtasksSendError::SerializeRequest)?;
-        Ok(Self::with_method(
-            auth,
-            "POST",
-            url,
-            Some("application/json"),
-            body,
-        ))
-    }
-
-    /// Builds a PUT request with the given value as JSON body.
-    pub fn put_json<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-    ) -> Result<Self, GtasksSendError> {
-        let body = serde_json::to_vec(body).map_err(GtasksSendError::SerializeRequest)?;
-        Ok(Self::with_method(
-            auth,
-            "PUT",
-            url,
-            Some("application/json"),
-            body,
-        ))
-    }
-
-    /// Builds a PUT request with the given value as JSON body, guarded
-    /// by an entity tag.
-    ///
-    /// See [`Self::with_guard`] for what the guard does.
-    pub fn put_json_if_match<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-        if_match: Option<&str>,
-    ) -> Result<Self, GtasksSendError> {
-        let body = serde_json::to_vec(body).map_err(GtasksSendError::SerializeRequest)?;
-        Self::with_guard(auth, "PUT", url, Some("application/json"), body, if_match)
-    }
-
-    /// Builds a PATCH request with the given value as JSON body.
-    pub fn patch_json<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-    ) -> Result<Self, GtasksSendError> {
-        let body = serde_json::to_vec(body).map_err(GtasksSendError::SerializeRequest)?;
-        Ok(Self::with_method(
-            auth,
-            "PATCH",
-            url,
-            Some("application/json"),
-            body,
-        ))
-    }
-
-    /// Builds a PATCH request with the given value as JSON body,
-    /// guarded by an entity tag.
-    ///
-    /// See [`Self::with_guard`] for what the guard does.
-    pub fn patch_json_if_match<B: Serialize>(
-        auth: &HttpAuthBearer,
-        url: Url,
-        body: &B,
-        if_match: Option<&str>,
-    ) -> Result<Self, GtasksSendError> {
-        let body = serde_json::to_vec(body).map_err(GtasksSendError::SerializeRequest)?;
-        Self::with_guard(auth, "PATCH", url, Some("application/json"), body, if_match)
-    }
-
-    /// Builds a request with an arbitrary method, content type and body.
-    pub fn with_method(
-        auth: &HttpAuthBearer,
-        method: &str,
-        url: Url,
-        content_type: Option<&str>,
-        body: Vec<u8>,
-    ) -> Self {
-        Self::build(auth, method, url, content_type, body, None)
-    }
-
-    /// Builds a request with an arbitrary method, content type, body
-    /// and optional entity tag guard.
-    ///
-    /// The guard rides as an `If-Match` header carrying the etag a read
-    /// returned, so the write only lands while the resource has not
-    /// moved underneath it; a stale tag comes back as HTTP 412. An
-    /// absent guard overwrites unconditionally. Task writes honour it,
-    /// task list writes ignore it.
-    ///
-    /// A guard holding a control character is refused: it would end
-    /// the header line it rides on.
-    pub fn with_guard(
-        auth: &HttpAuthBearer,
-        method: &str,
-        url: Url,
-        content_type: Option<&str>,
-        body: Vec<u8>,
-        if_match: Option<&str>,
-    ) -> Result<Self, GtasksSendError> {
-        if if_match.is_some_and(|tag| tag.contains(|c: char| c.is_ascii_control())) {
-            let reason = "entity tag holds a control character";
-            return Err(GtasksSendError::InvalidRequest(reason.into()));
-        }
-
-        Ok(Self::build(auth, method, url, content_type, body, if_match))
-    }
-
-    fn build(
-        auth: &HttpAuthBearer,
-        method: &str,
-        url: Url,
-        content_type: Option<&str>,
-        body: Vec<u8>,
-        if_match: Option<&str>,
-    ) -> Self {
-        let host = url.host_str().unwrap_or("localhost");
-
-        let mut request = HttpRequest::get(url.clone())
-            .header("Host", host)
-            .header("Accept", "application/json")
-            .header("Authorization", auth.to_authorization())
-            .body(body);
-
-        if let Some(content_type) = content_type {
-            request = request.header("Content-Type", content_type);
-        }
-
-        if let Some(if_match) = if_match {
-            request = request.header("If-Match", if_match);
-        }
-
-        request.method = method.into();
-
-        debug!("prepare request to send");
-        trace!("method: {method}");
-        trace!("url: {}://{host}{}", url.scheme(), url.path());
-        trace!("if_match: {if_match:?}");
-
-        Self {
-            state: State::Send(Http11Send::new(request)),
-            _phantom: PhantomData,
-        }
+        write!(f, "Tasks API returned HTTP {status}: {message}")
     }
 }
 
-impl<T: DeserializeOwned> GtasksCoroutine for GtasksSend<T> {
-    type Yield = GtasksYield;
-    type Return = Result<GtasksSendOutput<T>, GtasksSendError>;
+impl core::error::Error for GtasksApiError {}
 
-    fn resume(&mut self, arg: Option<&[u8]>) -> GtasksCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => match send.resume(arg) {
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRead) => {
-                    GtasksCoroutineState::Yielded(GtasksYield::WantsRead)
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsWrite(bytes)) => {
-                    GtasksCoroutineState::Yielded(GtasksYield::WantsWrite(bytes))
-                }
-                HttpCoroutineState::Yielded(HttpSendYield::WantsRedirect { .. }) => {
-                    GtasksCoroutineState::Complete(Err(GtasksSendError::UnexpectedRedirect))
-                }
-                HttpCoroutineState::Complete(Err(Http11SendError::InvalidRequest(err))) => {
-                    let err = GtasksSendError::InvalidRequest(err.to_string());
-                    GtasksCoroutineState::Complete(Err(err))
-                }
-                HttpCoroutineState::Complete(Err(err)) => {
-                    GtasksCoroutineState::Complete(Err(err.into()))
-                }
-                HttpCoroutineState::Complete(Ok(HttpSendOutput {
-                    response,
-                    keep_alive,
-                    ..
-                })) => {
-                    if response.status.is_success() {
-                        // NOTE: an empty 2xx body (a delete, a clear) is
-                        // normalised to `{}`: `null` would fail every
-                        // struct response with "invalid type: null".
-                        let body = if response.body.is_empty() {
-                            b"{}".as_slice()
-                        } else {
-                            response.body.as_slice()
-                        };
-
-                        match serde_json::from_slice::<T>(body) {
-                            Ok(response) => GtasksCoroutineState::Complete(Ok(GtasksSendOutput {
-                                response,
-                                keep_alive,
-                            })),
-                            Err(err) => GtasksCoroutineState::Complete(Err(
-                                GtasksSendError::ParseResponse(err),
-                            )),
-                        }
-                    } else {
-                        let mut err = GtasksApiError::parse(*response.status, &response.body);
-                        let delay = response.header("retry-after").and_then(parse_delay);
-
-                        err.retry_after = delay.or(err.retry_after);
-                        err.keep_alive = keep_alive;
-
-                        GtasksCoroutineState::Complete(Err(GtasksSendError::Api(err)))
-                    }
-                }
-            },
+/// The Tasks API URL of `segments` under [`GTASKS_API_BASE`], each one
+/// percent-encoded as a single path segment, so that an identifier can
+/// never read as a path separator, a query or a fragment.
+///
+/// A segment the URL would drop or resolve names no resource and is
+/// refused: an empty one, `.`, `..`, or one holding a tab or a line
+/// break.
+pub fn gtasks_api_url(segments: &[&str]) -> Result<Url, GtasksSendError> {
+    http_url_build(GTASKS_API_BASE, segments).map_err(|err| match err {
+        HttpUrlBuildError::InvalidBaseUrl(err, _) => GtasksSendError::ParseUrl(err),
+        HttpUrlBuildError::InvalidSegment(segment) => {
+            let reason = alloc::format!("path segment {segment:?} would not reach the server");
+            GtasksSendError::InvalidRequest(reason)
         }
+    })
+}
+
+/// Unit marker deserialized from empty 2xx bodies (delete, clear).
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct GtasksNoResponse;
+
+impl<'de> Deserialize<'de> for GtasksNoResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self)
     }
 }
 
-enum State {
-    Send(Http11Send),
+/// Builds an authorized, bodiless Tasks request: `method` on `url`,
+/// accepting JSON.
+///
+/// An `Authorization` value holding a control character is refused.
+pub fn gtasks_request(
+    http_auth: &SecretString,
+    method: &str,
+    url: Url,
+) -> Result<HttpRequest, GtasksSendError> {
+    gtasks_request_with(http_auth, method, url, None, Vec::new(), None)
+}
+
+/// Builds an authorized Tasks request: `method` on `url` with `body` as
+/// JSON, guarded by `if_match` when given.
+///
+/// The body is serialized first, then the header values checked as
+/// [`gtasks_request_with`] does.
+pub fn gtasks_request_json<B: Serialize + ?Sized>(
+    http_auth: &SecretString,
+    method: &str,
+    url: Url,
+    body: &B,
+    if_match: Option<&str>,
+) -> Result<HttpRequest, GtasksSendError> {
+    let body = serde_json::to_vec(body).map_err(GtasksSendError::SerializeRequest)?;
+    let content_type = Some("application/json");
+    gtasks_request_with(http_auth, method, url, content_type, body, if_match)
+}
+
+/// Builds an authorized Tasks request: `method` on `url`, accepting JSON,
+/// carrying `body` under `content_type` when given, and guarded by an
+/// entity tag when `if_match` is given.
+///
+/// The guard rides as an `If-Match` header carrying the etag a read
+/// returned, so the write only lands while the resource has not moved
+/// underneath it; a stale tag comes back as HTTP 412. An absent guard
+/// overwrites unconditionally. Task writes honour it, task list writes
+/// ignore it.
+///
+/// An `Authorization` value or a guard holding a control character is
+/// refused: it would end the header line it rides on. The error names
+/// the header, never its value. `method` and `content_type` are not
+/// checked here: only the host's serialiser (io-http's) refuses a method
+/// that is not a token or a content type holding a CR, a LF or a NUL, so
+/// a host with an HTTP stack of its own checks them itself.
+pub fn gtasks_request_with(
+    http_auth: &SecretString,
+    method: &str,
+    url: Url,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+    if_match: Option<&str>,
+) -> Result<HttpRequest, GtasksSendError> {
+    let authorization = gtasks_authorization(http_auth)?;
+
+    if if_match.is_some_and(|tag| tag.contains(|c: char| c.is_ascii_control())) {
+        let reason = "entity tag holds a control character";
+        return Err(GtasksSendError::InvalidRequest(reason.into()));
+    }
+
+    debug!("prepare request to send");
+    trace!("method: {method}");
+    trace!("url: {}", HttpUrlLog(url.as_str()));
+    trace!("if_match: {if_match:?}");
+
+    let mut request = HttpRequest::get(url)
+        .header("Accept", "application/json")
+        .header("Authorization", authorization)
+        .body(body);
+
+    if let Some(content_type) = content_type {
+        request = request.header("Content-Type", content_type);
+    }
+
+    if let Some(if_match) = if_match {
+        request = request.header("If-Match", if_match);
+    }
+
+    request.method = method.into();
+
+    Ok(request)
+}
+
+/// Sends `request` with one [`HttpSend`] and parses its 2xx JSON body
+/// into `T`.
+///
+/// An empty 2xx body (a delete, a clear) reads as `{}`:
+/// [`GtasksNoResponse`] ignores it and struct responses fall back to
+/// their `#[serde(default)]` fields, where `null` would fail every struct
+/// response with "invalid type: null".
+///
+/// A redirect fails with [`GtasksSendError::UnexpectedRedirect`], any
+/// other non-2xx status with [`GtasksSendError::Api`], its delay taken
+/// from the `Retry-After` header first. A head the host refuses to
+/// serialise fails with [`GtasksSendError::InvalidRequest`], as one
+/// refused before it is asked.
+pub async fn gtasks_send<V, T>(io: Io<V>, request: HttpRequest) -> Result<T, GtasksSendError>
+where
+    V: Yields<HttpSend>,
+    T: DeserializeOwned,
+{
+    let HttpResponse { body, .. } = gtasks_exchange(io, request).await?;
+
+    let body = if body.is_empty() {
+        b"{}".as_slice()
+    } else {
+        body.as_slice()
+    };
+
+    serde_json::from_slice(body).map_err(GtasksSendError::ParseResponse)
+}
+
+/// Sends `request` with one [`HttpSend`] and gives its 2xx response.
+async fn gtasks_exchange<V: Yields<HttpSend>>(
+    io: Io<V>,
+    request: HttpRequest,
+) -> Result<HttpResponse, GtasksSendError> {
+    let url = request.url.clone();
+    let method = request.method.clone();
+
+    debug!("send tasks request");
+    trace!("url: {}", HttpUrlLog(url.as_str()));
+
+    let response = match http_send(io, HttpSendParams::new(request)).await {
+        Ok(response) => response,
+        Err(HttpSendError::Send(Http11SendError::InvalidRequest(err))) => {
+            return Err(GtasksSendError::InvalidRequest(err.to_string()));
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if let Some(redirect) = HttpRedirect::from_response(&url, &response) {
+        return Err(GtasksSendError::UnexpectedRedirect(redirect.url));
+    }
+
+    if !response.status.is_success() {
+        let mut err = GtasksApiError::parse(*response.status, &response.body);
+        let delay = response.header("retry-after").and_then(parse_delay);
+
+        err.retry_after = delay.or(err.retry_after);
+        err.method = method;
+
+        return Err(GtasksSendError::Api(Box::new(err)));
+    }
+
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -504,7 +538,8 @@ struct ErrorBody {
 #[serde(rename_all = "camelCase")]
 struct ErrorItem {
     reason: Option<String>,
-    // NOTE: read loosely, so an unexpected shape cannot fail the envelope.
+    /// Read loosely, so that an unexpected shape cannot fail the
+    /// envelope.
     retry_delay: Option<Value>,
 }
 
@@ -548,20 +583,164 @@ fn parse_delay(value: &str) -> Option<Duration> {
     Some(Duration::new(secs, nanos))
 }
 
-/// Builds the URL of an API path from its segments.
-///
-/// Each segment is percent-encoded on its own, so an identifier can
-/// never read as a path separator, a query or a scheme. A segment the
-/// URL would drop is refused: an empty one, `.`, `..`, or one holding a
-/// tab or a line break.
-pub(crate) fn api_url<'a>(
-    segments: impl IntoIterator<Item = &'a str>,
-) -> Result<Url, GtasksSendError> {
-    http_url_build(GTASKS_API_BASE, segments).map_err(|err| match err {
-        HttpUrlBuildError::InvalidBaseUrl(err, _) => GtasksSendError::ParseUrl(err),
-        HttpUrlBuildError::InvalidSegment(segment) => {
-            let reason = format!("path segment {segment:?} would not reach the server");
-            GtasksSendError::InvalidRequest(reason)
+/// The `Authorization` header value `http_auth` exposes, refused when it
+/// holds a control character.
+fn gtasks_authorization(http_auth: &SecretString) -> Result<String, GtasksSendError> {
+    let authorization = http_auth.expose_secret().to_string();
+
+    if authorization.chars().any(char::is_control) {
+        let message = "Authorization header value holds a control character";
+        return Err(GtasksSendError::InvalidRequest(message.to_string()));
+    }
+
+    Ok(authorization)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::error::Error;
+
+    use alloc::{
+        boxed::Box,
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
+
+    use io_http::{
+        coroutine::HttpSendError,
+        rfc3986::query::{HttpQuerySerializeError, http_query_append},
+    };
+    use io_net::NetError;
+    use secrecy::SecretString;
+    use serde::Serialize;
+    use serde_json::from_str;
+    use url::Url;
+
+    use crate::v1::send::{GtasksApiError, GtasksSendError, gtasks_api_url, gtasks_request};
+
+    #[test]
+    fn flags_the_transient_statuses_as_retryable() {
+        let error = |status, body: &[u8]| {
+            let mut err = GtasksApiError::parse(status, body);
+            err.method = String::from("GET");
+            GtasksSendError::Api(Box::new(err))
+        };
+
+        for status in [429, 500, 502, 503, 504] {
+            let err = error(status, b"busy");
+            assert!(err.is_retryable(), "{status} should be retryable");
         }
-    })
+
+        for status in [400, 401, 403, 404, 409, 412] {
+            let err = error(status, b"nope");
+            assert!(!err.is_retryable(), "{status} should not be retryable");
+        }
+    }
+
+    /// Waiting does not lift the daily quota.
+    #[test]
+    fn tells_a_rate_limit_from_another_refusal() {
+        let error = |code: u16, reason: &str, status: &str| {
+            GtasksApiError::parse(
+                code,
+                format!(
+                    r#"{{"error":{{"code":{code},"message":"no","errors":[{{"reason":"{reason}"}}],"status":"{status}"}}}}"#
+                )
+                .as_bytes(),
+            )
+        };
+
+        assert!(error(403, "userRateLimitExceeded", "PERMISSION_DENIED").is_rate_limited());
+        assert!(error(403, "quotaExceeded", "PERMISSION_DENIED").is_rate_limited());
+        assert!(error(400, "badRequest", "RESOURCE_EXHAUSTED").is_rate_limited());
+        assert!(error(429, "badRequest", "UNKNOWN").is_rate_limited());
+
+        let daily = error(403, "dailyLimitExceeded", "PERMISSION_DENIED");
+        assert!(daily.has_reason("dailyLimitExceeded"));
+        assert!(!daily.is_rate_limited());
+        assert!(!daily.is_retryable());
+
+        let denied = error(403, "insufficientPermissions", "PERMISSION_DENIED");
+        assert!(!denied.is_rate_limited());
+
+        let missing = error(404, "notFound", "NOT_FOUND");
+        assert!(missing.is_not_found());
+        assert!(!missing.is_retryable());
+    }
+
+    /// No parameter struct of the crate holds a value the serializer
+    /// refuses, so the refusal is provoked on the two lines every call
+    /// taking parameters builds its URL with.
+    #[test]
+    fn refuses_a_parameter_the_query_cannot_carry() {
+        #[derive(Serialize)]
+        struct Params {
+            pair: (u32, u32),
+        }
+
+        fn list_url(params: &Params) -> Result<Url, GtasksSendError> {
+            let mut url = gtasks_api_url(&["users", "@me", "lists"])?;
+            http_query_append(&mut url, params)?;
+            Ok(url)
+        }
+
+        let err = list_url(&Params { pair: (1, 2) }).unwrap_err();
+        let cause = HttpQuerySerializeError::UnsupportedShape;
+
+        assert!(
+            matches!(&err, GtasksSendError::InvalidRequest(_)),
+            "got: {err:?}"
+        );
+        assert_eq!(err.to_string(), format!("Invalid Tasks request: {cause}"));
+        assert!(err.source().is_none());
+    }
+
+    /// The token is checked where the request is built, before anything
+    /// is asked, and the error never quotes it.
+    #[test]
+    fn token_holding_a_control_character_is_refused() {
+        for token in ["Bearer fake\r\nX-Injected: 1", "Bearer fake\n", "Bearer \0"] {
+            let auth = SecretString::from(token);
+            let url = gtasks_api_url(&["users", "@me", "lists"]).unwrap();
+            let err = gtasks_request(&auth, "GET", url).unwrap_err();
+
+            assert!(
+                matches!(&err, GtasksSendError::InvalidRequest(_)),
+                "{err:?}"
+            );
+            assert!(!err.to_string().contains("fake"), "{err}");
+        }
+    }
+
+    /// Each message of an error's chain says its own level only: none
+    /// repeats the message of a source below it, which a caller prints
+    /// by walking `source()`.
+    #[test]
+    fn no_error_message_repeats_its_source() {
+        let json = || from_str::<u8>("x").unwrap_err();
+        let lost = || HttpSendError::Connect(NetError::Eof);
+        let url = || Url::parse("no scheme").unwrap_err();
+
+        let errors: Vec<Box<dyn Error>> = vec![
+            Box::new(GtasksSendError::Send(lost())),
+            Box::new(GtasksSendError::SerializeRequest(json())),
+            Box::new(GtasksSendError::ParseResponse(json())),
+            Box::new(GtasksSendError::ParseUrl(url())),
+        ];
+
+        for err in errors {
+            let top = err.to_string();
+            let mut cur = err.source();
+
+            while let Some(source) = cur {
+                assert!(
+                    !top.contains(&source.to_string()),
+                    "{top:?} repeats {source}"
+                );
+                cur = source.source();
+            }
+        }
+    }
 }

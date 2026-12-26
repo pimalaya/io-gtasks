@@ -49,4 +49,4 @@ A `RELATED-TO` with no RELTYPE or `RELTYPE=PARENT` SHALL set `parent` to its val
 `from_ical` SHALL NOT read the UID into `id`: the caller addresses the task by the id it already holds, and the server assigns its own id on insert, ignoring one in the body.
 
 ### Requirement: A document without a VTODO is refused
-`from_ical` SHALL refuse a document that does not parse (`Parse`), one whose components hold no VTODO (`NotATodo`, naming the first component other than a VTIMEZONE) and one with no component at all (`NoTodo`).
+`from_ical` SHALL refuse a document that does not parse (`Parse`, the parser's error boxed, its type left out of the API), one whose components hold no VTODO (`NotATodo`, naming the first component other than a VTIMEZONE) and one with no component at all (`NoTodo`).

@@ -1,14 +1,13 @@
-//! Google Tasks API v1.
+//! # Google Tasks API v1
 //!
 //! `rest` mirrors the REST resource tree (`tasklists`, `tasks`); the
-//! sibling modules hold the transport primitive, the tri-state of the
-//! writable fields, the query serializer and the optional std client.
+//! sibling modules hold the exchange, the tri-state of the writable
+//! fields, and the commands extending io-free's runners with the session
+//! they are lent.
 
-#[cfg(feature = "std")]
+#[cfg(feature = "client")]
 pub mod client;
 pub mod field;
-#[cfg(feature = "client")]
-pub mod query;
 pub mod rest;
 #[cfg(feature = "client")]
 pub mod send;
